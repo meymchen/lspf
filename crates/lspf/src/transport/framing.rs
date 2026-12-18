@@ -108,8 +108,15 @@ fn parse_content_length(headers: &[u8]) -> Result<usize, TransportError> {
             continue;
         };
         if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            // `usize::from_str` also takes a leading `+`; the wire value is
+            // plain decimal digits only, as vscode-jsonrpc requires.
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(TransportError::Malformed(format!(
+                    "invalid Content-Length: {value:?} is not a decimal integer"
+                )));
+            }
             return value
-                .trim()
                 .parse()
                 .map_err(|e| TransportError::Malformed(format!("invalid Content-Length: {e}")));
         }
@@ -207,6 +214,35 @@ mod tests {
         assert!(
             matches!(error, TransportError::Malformed(message) if message.starts_with("invalid Content-Length:"))
         );
+    }
+
+    #[test]
+    fn rejects_a_content_length_that_is_not_plain_decimal_digits() {
+        for value in ["17junk", "17.0", "0x11", "+17", "17e0", "-1", "-17", ""] {
+            let mut codec = ContentLengthCodec::default();
+            let mut buf = BytesMut::from(
+                format!("Content-Length: {value}\r\n\r\n{{\"jsonrpc\":\"2.0\"}}").as_bytes(),
+            );
+
+            let error = codec.decode(&mut buf).unwrap_err();
+            assert!(
+                matches!(&error, TransportError::Malformed(message) if message.starts_with("invalid Content-Length:")),
+                "{value:?} was not rejected as malformed: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_padded_or_zero_prefixed_decimal_content_length() {
+        for value in ["17", "00017", " 17 ", "\t17"] {
+            let mut codec = ContentLengthCodec::default();
+            let mut buf = BytesMut::from(
+                format!("Content-Length: {value}\r\n\r\n{{\"jsonrpc\":\"2.0\"}}").as_bytes(),
+            );
+
+            let body = codec.decode(&mut buf).unwrap().unwrap();
+            assert_eq!(&body[..], br#"{"jsonrpc":"2.0"}"#, "{value:?}");
+        }
     }
 
     #[test]
