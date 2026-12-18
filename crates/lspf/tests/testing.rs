@@ -124,6 +124,32 @@ async fn server_journey_runs_the_reusable_public_lifecycle() {
     assert_eq!(methods, ["initialize", "initialized", "shutdown", "exit"]);
 }
 
+/// `shutdown` and `exit` take no parameters, so the scripted client omits
+/// `params` for them as a real client does, rather than sending `null`.
+#[tokio::test]
+async fn server_journey_sends_shutdown_and_exit_without_params() {
+    let server = Server::builder(()).build().unwrap();
+    let journey = ServerJourney::start(server).await.unwrap();
+    let capture = journey.capture();
+
+    assert_eq!(journey.finish().await.unwrap(), Outcome::Exit { code: 0 });
+
+    for event in capture.snapshot() {
+        let (method, params) = match event.message() {
+            RawMessage::Request { method, params, .. }
+            | RawMessage::Notification { method, params } => (method, params),
+            _ => continue,
+        };
+        if method == "shutdown" || method == "exit" {
+            assert!(
+                params.is_empty(),
+                "{method} carried params {:?}",
+                String::from_utf8_lossy(params)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn server_context_adopts_the_requests_work_done_token() {
     let server = Server::builder(())

@@ -13,6 +13,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::codec::encode_params;
 use crate::runtime::{Runtime, TaskHandle, TaskSend, default_runtime};
 use crate::types::{InitializeParams, InitializeResult, InitializedParams, ServerCapabilities};
 use crate::{
@@ -332,14 +333,10 @@ impl ServerJourney {
     /// Run shutdown and exit, then return the Server's terminal outcome.
     pub async fn finish(mut self) -> Result<Outcome, JourneyError> {
         let shutdown_id = RequestId::Number(2);
-        self.peer.send(request(
-            shutdown_id.clone(),
-            "shutdown",
-            &serde_json::Value::Null,
-        )?)?;
-        expect_success_response(&mut self.peer, &shutdown_id, "shutdown response").await?;
         self.peer
-            .send(notification("exit", &serde_json::Value::Null)?)?;
+            .send(request(shutdown_id.clone(), "shutdown", &())?)?;
+        expect_success_response(&mut self.peer, &shutdown_id, "shutdown response").await?;
+        self.peer.send(notification("exit", &())?)?;
         Ok(self.serving.join().await??)
     }
 }
@@ -450,7 +447,7 @@ fn request(
     Ok(RawMessage::Request {
         id,
         method: Cow::Borrowed(method),
-        params: Bytes::from(serde_json::to_vec(params)?),
+        params: encode_params(params)?,
     })
 }
 
@@ -460,7 +457,7 @@ fn notification(
 ) -> Result<RawMessage, serde_json::Error> {
     Ok(RawMessage::Notification {
         method: Cow::Borrowed(method),
-        params: Bytes::from(serde_json::to_vec(params)?),
+        params: encode_params(params)?,
     })
 }
 
