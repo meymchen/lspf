@@ -24,7 +24,7 @@
     "test:coverage": "npm run compile && node --enable-source-maps --test-coverage-exclude=\"out/!(extensionCore).js\" --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=../../coverage/vscode-test-client/lcov.info \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "vscode-languageclient": "^11.0.1",
+    "vscode-languageclient": "^12.0.0",
     "ws": "^8.21.3"
   },
   "devDependencies": {
