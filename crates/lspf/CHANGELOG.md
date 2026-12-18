@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.5](https://github.com/meymchen/lspf/compare/v1.0.4...v1.0.5) - 2026-12-18
+
+### Fixed
+
+- *(testing)* Omit params from the journey's shutdown and exit ([#346](https://github.com/meymchen/lspf/pull/346))
+- Upgrade the language client to 12.0.0 and patch serde_json advisories ([#344](https://github.com/meymchen/lspf/pull/344))
+
 ## [1.0.4](https://github.com/meymchen/lspf/compare/v1.0.3...v1.0.4) - 2026-11-25
 
 ### Changed
