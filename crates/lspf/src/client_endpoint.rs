@@ -12,9 +12,8 @@ use std::sync::{Arc, Mutex};
 use gen_lsp_types::{
     ClientCapabilities, ClientInfo, ExitNotification as Exit, InitializeParams,
     InitializeRequest as Initialize, InitializedNotification as Initialized, InitializedParams,
-    ProgressNotification as Progress, ProgressParams, ShutdownRequest as Shutdown,
-    WorkDoneProgressCreateParams, WorkDoneProgressCreateRequest as WorkDoneProgressCreate,
-    WorkDoneProgressParams,
+    ProgressNotification as Progress, ShutdownRequest as Shutdown, WorkDoneProgressCreateParams,
+    WorkDoneProgressCreateRequest as WorkDoneProgressCreate, WorkDoneProgressParams,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -22,10 +21,11 @@ use tracing::{Instrument, Span, debug};
 
 use crate::builder::SharedHandler;
 use crate::client::ClientHandle;
-use crate::client_progress::{ClientProgressRegistry, CreateOutcome};
+use crate::client_progress::{ClientProgressRegistry, CreateOutcome, PartialSender};
 use crate::codec::{decode_value, encode_params, erase_value, request_token};
 use crate::error::{BuildError, LspError};
 use crate::failure::FailureReporter;
+use crate::partial_result::PartialResultRequest;
 use crate::raw::RequestId;
 use crate::resource_policy::ResourcePolicy;
 use crate::runtime::{Runtime, TaskFuture, TaskSend, default_runtime, ensure_runtime_available};
@@ -232,10 +232,9 @@ impl ClientBuilder {
     ///
     /// The handler receives a connection-scoped [`ClientContext`] and decoded
     /// parameters. Notifications have no response or cancellation token.
-    /// Registered `$/progress` notifications are dispatched only for a token
-    /// created on this connection and a valid begin, report, or end transition;
-    /// the first end removes the token, so duplicate and late progress is
-    /// ignored.
+    /// A `$/progress` handler sees only valid work-done transitions. The first
+    /// end stops delivery; request tokens stay reserved until completion.
+    /// Partial results go to [`ServerHandle::request_with_partial_results`].
     pub fn notification<N, H, Fut>(mut self, handler: H) -> Self
     where
         N: Notification,
@@ -372,17 +371,6 @@ pub struct ServerHandle {
     progress: ClientProgressRegistry,
 }
 
-struct RequestProgressGuard {
-    registry: ClientProgressRegistry,
-    token: gen_lsp_types::ProgressToken,
-}
-
-impl Drop for RequestProgressGuard {
-    fn drop(&mut self) {
-        self.registry.remove(&self.token);
-    }
-}
-
 impl std::fmt::Debug for ServerHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -406,10 +394,80 @@ impl ServerHandle {
     /// A top-level `workDoneToken` in the encoded LSP params is registered for
     /// this request's lifetime, so matching `$/progress` notifications use the
     /// same ordered, connection-local lifecycle as server-created progress.
+    /// For standard methods supporting partial results, a non-null
+    /// `partialResultToken` requires [`Self::request_with_partial_results`];
+    /// otherwise this returns [`ClientError::InvalidHelperParams`] before send.
     pub async fn request<R>(&self, params: R::Params) -> std::result::Result<R::Result, ClientError>
     where
         R: Request,
     {
+        self.send_request::<R>(params, None).await
+    }
+
+    /// Deliver typed chunks in wire order and return the separate final response.
+    ///
+    /// Supply a `partialResultToken` distinct from any active progress token,
+    /// including the optional `workDoneToken`. The server may instead return
+    /// the complete answer in the response without producing any chunks.
+    ///
+    /// The callback runs on the requesting future, not the connection driver.
+    /// Keep it nonblocking. If 64 chunks are already queued, the next chunk
+    /// cancels this request with [`ClientError::Cancelled`]. A malformed chunk
+    /// returns [`ClientError::Deserialize`]. Discard chunks on failure except
+    /// for a remote `RequestCancelled` (-32800), which permits incomplete results.
+    ///
+    /// ```
+    /// use lspf::types::{Location, ProgressToken, ReferenceParams, ReferencesRequest};
+    /// use lspf::{ClientError, ServerHandle};
+    ///
+    /// async fn references(server: &ServerHandle, mut params: ReferenceParams)
+    ///     -> Result<Vec<Location>, ClientError>
+    /// {
+    ///     params.partial_result_params.partial_result_token = Some(ProgressToken::Int(8));
+    ///     let mut matches = Vec::new();
+    ///     let response = server.request_with_partial_results::<ReferencesRequest>(
+    ///         params, |chunk| matches.extend(chunk),
+    ///     ).await?;
+    ///     matches.extend(response.unwrap_or_default());
+    ///     Ok(matches)
+    /// }
+    /// ```
+    pub async fn request_with_partial_results<R: PartialResultRequest>(
+        &self,
+        params: <R as Request>::Params,
+        mut on_chunk: impl FnMut(R::PartialResult),
+    ) -> std::result::Result<<R as Request>::Result, ClientError> {
+        let (sender, mut chunks, overflow) = PartialSender::channel();
+        let request = self.send_request::<R>(params, Some(sender));
+        // Correlation drops the sender. Drain preceding chunks even when the
+        // peer's final response is a cancellation. A local delivery failure
+        // instead drops the pending request, using its normal cancellation path.
+        let (result, ()) = futures_util::future::try_join(async { Ok(request.await) }, async {
+            let mut remaining = PartialSender::CAPACITY;
+            while let Ok(value) = chunks.recv().await {
+                on_chunk(serde_json::from_value(value).map_err(ClientError::Deserialize)?);
+                // Let the request deadline run even if another thread keeps
+                // replenishing the queue as quickly as we drain it.
+                remaining -= 1;
+                if remaining == 0 {
+                    default_runtime().yield_now().await;
+                    remaining = PartialSender::CAPACITY;
+                }
+            }
+            if overflow.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ClientError::Cancelled);
+            }
+            Ok(())
+        })
+        .await?;
+        result
+    }
+
+    async fn send_request<R: Request>(
+        &self,
+        params: R::Params,
+        sender: Option<PartialSender>,
+    ) -> std::result::Result<R::Result, ClientError> {
         self.lifecycle.ensure_running(R::METHOD)?;
         let params = encode_params(&params).map_err(ClientError::Serialize)?;
         let value = if params.is_empty() {
@@ -417,23 +475,19 @@ impl ServerHandle {
         } else {
             serde_json::from_slice(&params).map_err(ClientError::Serialize)?
         };
-        let token: Option<gen_lsp_types::ProgressToken> =
-            request_token(&value, "workDoneToken").map_err(ClientError::Serialize)?;
-        let _request_progress_guard = match token {
-            Some(token) => {
-                if !self.progress.try_register_request(token.clone()) {
-                    return Err(ClientError::InvalidHelperParams(
-                        "duplicate work-done progress token".to_string(),
-                    ));
-                }
-                Some(RequestProgressGuard {
-                    registry: self.progress.clone(),
-                    token,
-                })
-            }
-            None => None,
+        let work = request_token(&value, "workDoneToken").map_err(ClientError::Serialize)?;
+        let partial = if crate::partial_result::supports_method(R::METHOD) {
+            request_token(&value, "partialResultToken").map_err(ClientError::Serialize)?
+        } else {
+            None
         };
-        self.inner.request_encoded::<R>(params).await
+        if partial.is_some() != sender.is_some() {
+            return Err(ClientError::InvalidHelperParams(
+                "partialResultToken and request_with_partial_results must be used together".into(),
+            ));
+        }
+        let tokens = self.progress.register_request(work, partial.zip(sender))?;
+        self.inner.request_encoded::<R>(params, tokens).await
     }
 
     /// Request a graceful LSP shutdown from the connected server.
@@ -866,7 +920,7 @@ impl<R: Runtime> ClientEngine<R> {
             debug!(%method, "notification after client shutdown ignored");
             return;
         }
-        let params = match decode_value(&params) {
+        let mut params = match decode_value(&params) {
             Ok(params) => params,
             Err(error) => {
                 debug!(%method, %error, "server notification with malformed params ignored");
@@ -874,20 +928,16 @@ impl<R: Runtime> ClientEngine<R> {
             }
         };
         let progress_delivery = if method == Progress::METHOD {
-            let progress = match serde_json::from_value::<ProgressParams>(params.clone()) {
-                Ok(progress) => progress,
-                Err(error) => {
-                    debug!(%method, %error, "server progress with malformed params ignored");
-                    return;
-                }
+            let (Ok(Some(token)), Some(value)) =
+                (request_token(&params, "token"), params.get_mut("value"))
+            else {
+                debug!(%method, "server progress with malformed params ignored");
+                return;
             };
-            match self.progress.accept(&progress) {
-                Some(delivery) => Some(delivery),
-                None => {
-                    debug!(token = ?progress.token, "inactive or invalid server progress ignored");
-                    return;
-                }
-            }
+            let Some(delivery) = self.progress.accept(&token, value) else {
+                return;
+            };
+            Some(delivery)
         } else {
             None
         };

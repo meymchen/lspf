@@ -70,11 +70,8 @@ pub(crate) trait Runtime {
 
     /// Yield execution back to the runtime so other tasks can run.
     ///
-    /// The kernel reaches an executor-specific yield only through this seam.
-    /// Today's kernel sites all await task joins or channel receives, which
-    /// yield naturally, so the method is exercised by the runtime's own tests
-    /// rather than by kernel call sites.
-    #[allow(dead_code)]
+    /// A continuously replenished partial-result queue can otherwise keep
+    /// returning ready chunks without yielding to the request deadline.
     fn yield_now(&self) -> impl Future<Output = ()>;
 
     /// Wait for a connection-owned deadline without exposing the selected

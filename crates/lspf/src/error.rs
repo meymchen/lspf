@@ -59,7 +59,8 @@ pub enum ClientError {
     #[error("client outbound queue capacity is exhausted")]
     OutboundOverloaded,
 
-    /// The session was cancelled before the peer answered the request.
+    /// The session closed before the peer answered, or the request's
+    /// partial-result queue overflowed.
     #[error("client request was cancelled")]
     Cancelled,
 
@@ -79,13 +80,13 @@ pub enum ClientError {
     #[error("remote error (code {code}): {message}", code = .0.code, message = .0.message)]
     Remote(crate::raw::JsonRpcError),
 
-    /// The remote peer returned a success result that could not be decoded
-    /// into the expected type.
+    /// A success result or partial-result chunk could not be decoded into
+    /// the expected type.
     #[error("failed to deserialize client response: {0}")]
     Deserialize(#[source] serde_json::Error),
 
-    /// A named helper rejected its own parameters before anything was
-    /// encoded or enqueued: no request or notification was sent.
+    /// The operation rejected its parameters before enqueueing a request
+    /// or notification.
     #[error("invalid helper parameters: {0}")]
     InvalidHelperParams(String),
 

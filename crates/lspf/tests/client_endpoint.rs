@@ -8,7 +8,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use lspf::types::notification::{Notification, Progress};
 use lspf::types::request::{RegisterCapability, Request, WorkDoneProgressCreate};
-use lspf::types::{ClientCapabilities, ClientInfo, InitializeResult, ServerCapabilities};
+use lspf::types::{
+    ClientCapabilities, ClientInfo, InitializeResult, Location, ReferenceParams, ReferencesRequest,
+    ServerCapabilities,
+};
 use lspf::{
     Client, ClientBuilder, ClientConnection, ClientError, Outcome, RawMessage, RequestId,
     ResourcePolicy, ServerHandle, Transport, TransportError, TransportReader, TransportWriter,
@@ -207,6 +210,219 @@ impl ConnectedClient {
     async fn outcome(self) -> Outcome {
         self.serving.await.unwrap().unwrap()
     }
+}
+
+fn references(token: Option<i32>) -> ReferenceParams {
+    serde_json::from_value(json!({
+        "textDocument":{"uri":"file:///test.rs"}, "position":{"line":0,"character":1},
+        "context":{"includeDeclaration":true}, "partialResultToken":token
+    }))
+    .unwrap()
+}
+
+fn chunk(token: i32, value: Value) -> RawMessage {
+    RawMessage::Notification {
+        method: Cow::Borrowed("$/progress"),
+        params: Bytes::from(json!({"token":token,"value":value}).to_string()),
+    }
+}
+
+#[tokio::test]
+async fn client_receives_the_same_references_streamed_and_unstreamed() {
+    let (to_server, incoming) = mpsc::unbounded_channel();
+    let (outgoing, from_server) = mpsc::unbounded_channel();
+    let server = lspf::Server::builder(())
+        .feature(
+            lspf::features::references(Default::default()),
+            |_, ctx: lspf::ServerContext, _, _| async move {
+                let locations: Vec<Location> = [2, 7]
+                    .into_iter()
+                    .map(|line| {
+                        serde_json::from_value(json!({
+                            "uri": "file:///test.rs",
+                            "range": {
+                                "start": {"line": line, "character": 0},
+                                "end": {"line": line, "character": 3}
+                            }
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                let Some(sink) = ctx.partial_results::<ReferencesRequest>() else {
+                    return Ok(Some(locations));
+                };
+                let progress = ctx
+                    .begin_progress(lspf::ProgressOptions::new("Find"))
+                    .unwrap()
+                    .unwrap();
+                for location in locations {
+                    sink.report(vec![location]).unwrap();
+                }
+                progress.end(None).unwrap();
+                Ok(None)
+            },
+        )
+        .build()
+        .unwrap();
+    let serving = tokio::spawn(server.serve(ChannelTransport { incoming, outgoing }));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let connection = Client::builder(ClientCapabilities::default())
+        .notification::<Progress, _, _>(move |_, params| {
+            tx.send((params.token, params.value)).unwrap();
+            async {}
+        })
+        .build(ChannelTransport {
+            incoming: from_server,
+            outgoing: to_server,
+        })
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let handle = connection.server();
+    let driving = tokio::spawn(connection.serve());
+    let full = handle
+        .request::<ReferencesRequest>(references(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut params = references(Some(8));
+    params.work_done_progress_params.work_done_token = Some(lspf::types::ProgressToken::Int(7));
+    let mut chunks = Vec::new();
+    let result = handle
+        .request_with_partial_results::<ReferencesRequest>(params, |chunk| chunks.push(chunk))
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    assert_eq!(chunks, [vec![full[0].clone()], vec![full[1].clone()]]);
+    for kind in ["begin", "end"] {
+        let (token, value) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, lspf::types::ProgressToken::Int(7));
+        assert_eq!(value["kind"], kind);
+    }
+    handle.shutdown().await.unwrap();
+    handle.exit().unwrap();
+    assert_eq!(driving.await.unwrap().unwrap(), Outcome::Exit { code: 0 });
+    assert_eq!(serving.await.unwrap().unwrap(), Outcome::Exit { code: 0 });
+}
+
+#[tokio::test]
+async fn partial_results_are_scoped_to_the_wire_response_and_bounded_per_request() {
+    let mut client = ConnectedClient::start(Client::builder(ClientCapabilities::default())).await;
+    let server = client.server.clone();
+    assert!(matches!(
+        server
+            .request::<ReferencesRequest>(references(Some(1)))
+            .await,
+        Err(ClientError::InvalidHelperParams(_))
+    ));
+    let mut slow = Box::pin(
+        server.request_with_partial_results::<ReferencesRequest>(references(Some(1)), |_| {}),
+    );
+    assert!(futures_util::poll!(&mut slow).is_pending());
+    let slow_id = client.recv_request_id("textDocument/references").await;
+    let mut duplicate = references(Some(2));
+    duplicate.work_done_progress_params.work_done_token = Some(lspf::types::ProgressToken::Int(1));
+    assert!(matches!(
+        server
+            .request_with_partial_results::<ReferencesRequest>(duplicate, |_| {})
+            .await,
+        Err(ClientError::InvalidHelperParams(_))
+    ));
+
+    let mut received = 0;
+    let mut other = Box::pin(
+        server.request_with_partial_results::<ReferencesRequest>(references(Some(2)), |_| {
+            received += 1
+        }),
+    );
+    assert!(futures_util::poll!(&mut other).is_pending());
+    let other_id = client.recv_request_id("textDocument/references").await;
+    for _ in 0..64 {
+        client.send(chunk(2, json!([])));
+        client.send(chunk(1, json!([])));
+    }
+    client.send(chunk(1, json!([])));
+    client.send(response(other_id, Value::Null));
+    client.send(chunk(2, json!("too late")));
+    // A subsequent response is a barrier: the driver read the late chunk
+    // before either streaming caller resumed, despite the full queue.
+    let mut barrier = Box::pin(server.request::<ReferencesRequest>(references(None)));
+    assert!(futures_util::poll!(&mut barrier).is_pending());
+    let id = client.recv_request_id("textDocument/references").await;
+    client.send(response(id, Value::Null));
+    tokio::time::timeout(Duration::from_secs(2), barrier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.await.unwrap(), None);
+    assert_eq!(received, 64);
+    assert!(matches!(slow.await, Err(ClientError::Cancelled)));
+    let RawMessage::Notification { method, params } = client.recv().await else {
+        panic!("expected cancellation")
+    };
+    assert_eq!(method, "$/cancelRequest");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&params).unwrap(),
+        json!({"id":slow_id})
+    );
+
+    let mut retry = Box::pin(server.request_with_partial_results::<ReferencesRequest>(
+        references(Some(1)),
+        |_| unreachable!(),
+    ));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    let _ = client.recv_request_id("textDocument/references").await;
+    client.send(chunk(1, json!("invalid")));
+    assert!(matches!(retry.await, Err(ClientError::Deserialize(_))));
+    server.disconnect();
+    assert_eq!(client.outcome().await, Outcome::TransportClosed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_results_preserve_remote_cancellation_and_release_tokens_on_timeout() {
+    let mut client = ConnectedClient::start(
+        Client::builder(ClientCapabilities::default()).resource_policy(ResourcePolicy {
+            outbound_request_timeout: Some(Duration::from_secs(5)),
+            ..ResourcePolicy::default()
+        }),
+    )
+    .await;
+    let server = client.server.clone();
+    let mut received = 0;
+    let mut request = Box::pin(
+        server.request_with_partial_results::<ReferencesRequest>(references(Some(3)), |_| {
+            received += 1
+        }),
+    );
+    assert!(futures_util::poll!(&mut request).is_pending());
+    let id = client.recv_request_id("textDocument/references").await;
+    client.send(chunk(3, json!([])));
+    client.send(RawMessage::Response {
+        id,
+        result: Err(lspf::JsonRpcError {
+            code: -32800,
+            message: "cancelled".into(),
+            data: None,
+        }),
+    });
+    assert!(matches!(request.await, Err(ClientError::Remote(error)) if error.code == -32800));
+    assert_eq!(received, 1);
+
+    let retry =
+        || server.request_with_partial_results::<ReferencesRequest>(references(Some(3)), |_| {});
+    assert!(matches!(retry().await, Err(ClientError::Timeout)));
+    let _ = client.recv_request_id("textDocument/references").await;
+    assert_eq!(client.recv().await.method(), Some("$/cancelRequest"));
+    let mut pending = Box::pin(retry());
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let _ = client.recv_request_id("textDocument/references").await;
+    server.disconnect();
+    assert!(matches!(pending.await, Err(ClientError::Cancelled)));
+    assert_eq!(client.outcome().await, Outcome::TransportClosed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

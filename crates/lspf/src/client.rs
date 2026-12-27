@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{trace, warn};
 
+use crate::client_progress::RequestTokens;
 use crate::codec::encode_params;
 use crate::error::ClientError;
 use crate::progress::ProgressRegistry;
@@ -74,6 +75,7 @@ struct OutboundInner {
 
 struct PendingEntry {
     tx: oneshot::Sender<PendingOutcome>,
+    progress: Option<Box<RequestTokens>>,
     telemetry: Option<PendingTelemetry>,
     deadline_started: Option<crate::telemetry::Instant>,
 }
@@ -208,20 +210,12 @@ impl OutboundRegistry {
     /// Returns the allocated ID and the receiver the caller should await.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn insert(&self) -> InsertOutcome {
-        self.insert_inner(None)
-    }
-
-    fn insert_traced(
-        &self,
-        trace: crate::telemetry::ConnectionTrace,
-        method: &'static str,
-        timeout: Option<Duration>,
-    ) -> InsertOutcome {
-        self.insert_inner(Some((trace, method, timeout)))
+        self.insert_inner(None, None)
     }
 
     fn insert_inner(
         &self,
+        progress: Option<Box<RequestTokens>>,
         telemetry: Option<(
             crate::telemetry::ConnectionTrace,
             &'static str,
@@ -248,6 +242,7 @@ impl OutboundRegistry {
             id,
             PendingEntry {
                 tx,
+                progress,
                 telemetry,
                 deadline_started: None,
             },
@@ -308,6 +303,7 @@ impl OutboundRegistry {
                 DeadlineAction::Completed,
             );
             drop(inner);
+            drop(entry.progress);
             // Receiver may be gone if the caller was cancelled; ignore.
             let _ = entry.tx.send(PendingOutcome::Response(result));
             true
@@ -384,6 +380,7 @@ impl OutboundRegistry {
         }
         drop(inner);
         for entry in entries.into_values() {
+            drop(entry.progress);
             let _ = entry.tx.send(PendingOutcome::Cancelled);
         }
     }
@@ -1033,13 +1030,16 @@ impl ClientHandle {
         R: Request,
     {
         let params = encode_params(&params).map_err(ClientError::Serialize)?;
-        self.request_encoded::<R>(params).await
+        self.request_encoded::<R>(params, None).await
     }
 
     /// Enqueue an already encoded typed request. The Client endpoint uses
-    /// this seam after inspecting the same bytes for a top-level work-done
-    /// progress token, avoiding two serialization passes.
-    pub(crate) async fn request_encoded<R>(&self, params: Bytes) -> Result<R::Result, ClientError>
+    /// this seam after inspecting the same bytes for progress tokens.
+    pub(crate) async fn request_encoded<R>(
+        &self,
+        params: Bytes,
+        progress: Option<Box<RequestTokens>>,
+    ) -> Result<R::Result, ClientError>
     where
         R: Request,
     {
@@ -1054,10 +1054,9 @@ impl ClientHandle {
         //    prior in-flight handler is still draining while a new one
         //    starts), fail fast instead of enqueuing a request that would
         //    never receive a response.
-        let (id, rx) = match self.outbound.insert_traced(
-            self.telemetry,
-            R::METHOD,
-            self.outbound_request_timeout,
+        let (id, rx) = match self.outbound.insert_inner(
+            progress,
+            Some((self.telemetry, R::METHOD, self.outbound_request_timeout)),
         ) {
             InsertOutcome::Inserted(id, rx) => (id, rx),
             InsertOutcome::Closed => return Err(ClientError::ConnectionClosed),

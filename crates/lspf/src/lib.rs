@@ -46,7 +46,6 @@ mod capability;
 mod client;
 #[cfg(any(feature = "runtime-tokio", target_arch = "wasm32"))]
 mod client_endpoint;
-#[cfg(any(feature = "runtime-tokio", target_arch = "wasm32"))]
 mod client_progress;
 mod codec;
 mod context;
