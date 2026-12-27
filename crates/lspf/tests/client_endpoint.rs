@@ -1008,81 +1008,114 @@ async fn client_uses_shared_correlation_and_close_for_outbound_requests() {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_uses_shared_admission_and_cancellation_for_reverse_requests() {
-    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-    let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
-    let client = Client::builder(ClientCapabilities::default())
-        .resource_policy(ResourcePolicy {
-            max_inbound_requests: 1,
-            ..ResourcePolicy::default()
-        })
-        .request::<ClientEcho, _, _>(move |_ctx, _params, cancellation| {
-            let started_tx = started_tx.clone();
-            async move {
-                started_tx.send(cancellation.clone()).unwrap();
-                cancellation.cancelled().await;
-                Err(lspf::LspError::RequestCancelled)
-            }
-        })
-        .build(ChannelTransport {
-            incoming: incoming_rx,
-            outgoing: outgoing_tx,
-        })
-        .expect("client builds");
-    let connection = initialize_client(client, &incoming_tx, &mut outgoing_rx, |_| {}).await;
-    let serving = tokio::spawn(connection.serve());
-    let _initialized = recv(&mut outgoing_rx).await;
+fn reverse_echo(id: i32, text: &str) -> RawMessage {
+    RawMessage::Request {
+        id: RequestId::Number(id),
+        method: Cow::Borrowed(ClientEcho::METHOD),
+        params: Bytes::from(serde_json::to_vec(&EchoParams { text: text.into() }).unwrap()),
+    }
+}
 
-    incoming_tx
-        .send(RawMessage::Request {
-            id: RequestId::Number(10),
-            method: Cow::Borrowed(ClientEcho::METHOD),
-            params: Bytes::from_static(br#"{"text":"first"}"#),
-        })
-        .unwrap();
-    let cancellation = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    incoming_tx
-        .send(RawMessage::Request {
-            id: RequestId::Number(11),
-            method: Cow::Borrowed(ClientEcho::METHOD),
-            params: Bytes::from_static(br#"{"text":"over limit"}"#),
-        })
-        .unwrap();
-    match recv(&mut outgoing_rx).await {
+async fn expect_healthy_echo(client: &mut ConnectedClient, id: i32) {
+    client.send(reverse_echo(id, "healthy"));
+    match client.recv().await {
         RawMessage::Response {
-            id: RequestId::Number(11),
-            result: Err(error),
+            id: response_id,
+            result: Ok(result),
         } => {
-            assert_eq!(error.code, -32802);
-            assert_eq!(error.message, "inbound request capacity exhausted");
+            assert_eq!(response_id, RequestId::Number(id));
+            assert_eq!(
+                serde_json::from_slice::<EchoResult>(&result).unwrap().text,
+                "healthy"
+            );
         }
-        other => panic!("expected admission rejection, got {other:?}"),
+        other => panic!("expected a successful request after reaping, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reverse_requests_hold_capacity_until_reaped_after_cancellation_or_deadline() {
+    async fn expect_event(observed: &mut mpsc::UnboundedReceiver<String>, expected: &str) {
+        let event = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+            .await
+            .expect("handler event before watchdog timeout");
+        assert_eq!(event.as_deref(), Some(expected));
     }
 
-    incoming_tx
-        .send(RawMessage::Notification {
-            method: Cow::Borrowed("$/cancelRequest"),
-            params: Bytes::from_static(br#"{"id":10}"#),
-        })
-        .unwrap();
-    match recv(&mut outgoing_rx).await {
-        RawMessage::Response {
-            id: RequestId::Number(10),
-            result: Err(error),
-        } => assert_eq!(error.code, -32800),
-        other => panic!("expected cancellation response, got {other:?}"),
-    }
-    tokio::time::timeout(Duration::from_secs(2), cancellation.cancelled())
-        .await
-        .expect("handler observes cancellation");
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let deadline = Duration::from_secs(5);
+    let mut client = ConnectedClient::start(
+        Client::builder(ClientCapabilities::default())
+            .resource_policy(ResourcePolicy {
+                max_inbound_requests: 1,
+                handler_timeout: deadline,
+                ..ResourcePolicy::default()
+            })
+            .request::<ClientEcho, _, _>(move |_ctx, params, cancellation| {
+                let events = events.clone();
+                async move {
+                    events.send(params.text.clone()).unwrap();
+                    if params.text != "healthy" {
+                        cancellation.cancelled().await;
+                        events.send("cancelled".into()).unwrap();
+                        if params.text == "deadline" {
+                            panic!("late panic after deadline");
+                        }
+                    }
+                    Ok(EchoResult { text: params.text })
+                }
+            }),
+    )
+    .await;
 
-    drop(incoming_tx);
-    assert_eq!(serving.await.unwrap().unwrap(), Outcome::TransportClosed);
+    for ending in ["peer", "deadline"] {
+        client.send(reverse_echo(10, ending));
+        expect_event(&mut observed, ending).await;
+        client.send(reverse_echo(11, "over limit"));
+        assert!(matches!(client.recv().await, RawMessage::Response {
+            id: RequestId::Number(11), result: Err(error),
+        } if error.code == -32802 && error.message == "inbound request capacity exhausted"));
+
+        if ending == "peer" {
+            // Queue both messages without yielding on this single-threaded
+            // runtime. The driver claims cancellation and sees the probe
+            // before the woken handler can return its late success.
+            client.send(RawMessage::Notification {
+                method: Cow::Borrowed("$/cancelRequest"),
+                params: Bytes::from_static(br#"{"id":10}"#),
+            });
+            client.send(reverse_echo(12, "before reap"));
+            assert!(matches!(client.recv().await, RawMessage::Response {
+                id: RequestId::Number(10), result: Err(error),
+            } if error.code == -32800));
+            assert!(matches!(client.recv().await, RawMessage::Response {
+                id: RequestId::Number(12), result: Err(error),
+            } if error.code == -32802 && error.message == "inbound request capacity exhausted"));
+        } else {
+            tokio::time::advance(deadline).await;
+            assert!(matches!(client.recv().await, RawMessage::Response {
+                id: RequestId::Number(10), result: Err(error),
+            } if error.code == -32802 && error.message == "handler deadline expired"));
+        }
+        expect_event(&mut observed, "cancelled").await;
+
+        // No rejected request entered its handler. The next input reaps the
+        // finished task, and both a fresh ID and the original ID work again.
+        for id in [13, 10] {
+            expect_healthy_echo(&mut client, id).await;
+            expect_event(&mut observed, "healthy").await;
+        }
+    }
+    client.server.disconnect();
+    assert_eq!(
+        client.serving.await.unwrap().unwrap(),
+        Outcome::TransportClosed
+    );
+    assert!(
+        client.outgoing.try_recv().is_err(),
+        "extra terminal response"
+    );
+    assert!(observed.try_recv().is_err(), "unexpected handler entry");
 }
 
 #[tokio::test]
@@ -1105,11 +1138,7 @@ async fn client_reverse_handler_panics_release_capacity_and_request_ids() {
     .await;
 
     for panic_at in ["construct panic", "poll panic"] {
-        client.send(RawMessage::Request {
-            id: RequestId::Number(10),
-            method: Cow::Borrowed(ClientEcho::METHOD),
-            params: Bytes::from(serde_json::to_vec(&json!({ "text": panic_at })).unwrap()),
-        });
+        client.send(reverse_echo(10, panic_at));
         match client.recv().await {
             RawMessage::Response {
                 id: RequestId::Number(10),
@@ -1124,24 +1153,7 @@ async fn client_reverse_handler_panics_release_capacity_and_request_ids() {
         // A new ID proves capacity was returned; reusing the failed ID also
         // proves its registry entry was removed. Neither needs cancellation.
         for id in [11, 10] {
-            client.send(RawMessage::Request {
-                id: RequestId::Number(id),
-                method: Cow::Borrowed(ClientEcho::METHOD),
-                params: Bytes::from_static(br#"{"text":"healthy"}"#),
-            });
-            match client.recv().await {
-                RawMessage::Response {
-                    id: response_id,
-                    result: Ok(result),
-                } => {
-                    assert_eq!(response_id, RequestId::Number(id));
-                    assert_eq!(
-                        serde_json::from_slice::<EchoResult>(&result).unwrap().text,
-                        "healthy"
-                    );
-                }
-                other => panic!("expected a successful request after panic, got {other:?}"),
-            }
+            expect_healthy_echo(&mut client, id).await;
         }
     }
 
