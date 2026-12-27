@@ -290,36 +290,77 @@ pub fn incremental_edits(data: &[u8]) {
     let replacement =
         String::from_utf8_lossy(payload.get(split + 1..).unwrap_or_default()).into_owned();
     let uri = Uri::from_str("file:///fuzz.txt").expect("static URI parses");
-    let encoding = match controls.first().copied().unwrap_or_default() % 3 {
+    let selector = controls.first().copied().unwrap_or_default();
+    let encoding = match selector % 3 {
         0 => PositionEncoding::Utf8,
         1 => PositionEncoding::Utf32,
         _ => PositionEncoding::Utf16,
     };
-    let mut document = Document::provider_snapshot(uri, initial, encoding);
-    let change = if controls.first().copied().unwrap_or_default() % 5 == 0 {
-        gen_lsp_types::TextDocumentContentChangeWholeDocument::new(replacement).into()
-    } else {
-        gen_lsp_types::TextDocumentContentChangePartial::new(
-            Range::new(
-                position_from(controls.get(1..5).unwrap_or_default()),
-                position_from(controls.get(5..9).unwrap_or_default()),
-            ),
-            None,
-            replacement,
+    let original = Document::provider_snapshot(uri, initial.clone(), encoding);
+    let range = (selector % 5 != 0).then(|| {
+        Range::new(
+            position_from(controls.get(1..5).unwrap_or_default()),
+            position_from(controls.get(5..9).unwrap_or_default()),
         )
-        .into()
+    });
+    let change = if let Some(range) = range {
+        gen_lsp_types::TextDocumentContentChangePartial::new(range, None, replacement.clone())
+            .into()
+    } else {
+        gen_lsp_types::TextDocumentContentChangeWholeDocument::new(replacement.clone()).into()
     };
 
-    let before = document.text(None).into_owned();
-    let result = document.apply_change(change, LARGE_INPUT_LIMIT);
-    if result.is_err() {
+    let mut document = original.clone();
+    if document.apply_change(change, LARGE_INPUT_LIMIT).is_err() {
         assert_eq!(
             document.text(None),
-            before,
+            initial,
             "a rejected edit mutated the document"
         );
-    } else {
-        assert!(document.text(None).len() <= LARGE_INPUT_LIMIT);
+        return;
+    }
+
+    // Splice a flat string using only the pre-edit coordinates, then rebuild
+    // the line index from scratch under the same Unicode line model.
+    let (start, end) = match range {
+        Some(range) => (
+            original
+                .position_to_offset(range.start)
+                .expect("accepted start"),
+            original
+                .position_to_offset(range.end)
+                .expect("accepted end"),
+        ),
+        None => (0, initial.len()),
+    };
+    let mut expected = initial;
+    expected.replace_range(start..end, &replacement);
+    assert_eq!(document.text(None), expected);
+    assert!(expected.len() <= LARGE_INPUT_LIMIT);
+
+    // Probe both seams and their immediate scalar neighbors, even for long
+    // lines. A seam can fall inside CRLF, so compare the reverse mapping with
+    // the fresh snapshot rather than demanding a round trip there.
+    let probes = [start, start + replacement.len()].map(|offset| {
+        [
+            expected.floor_char_boundary(offset.saturating_sub(1)),
+            offset,
+            expected.ceil_char_boundary(offset + 1),
+        ]
+    });
+    let fresh = Document::provider_snapshot(document.uri().clone(), expected, encoding);
+    assert_eq!(document.line_count(), fresh.line_count());
+    for offset in probes.into_iter().flatten() {
+        let position = fresh.offset_to_position(offset).expect("scalar boundary");
+        assert_eq!(document.offset_to_position(offset), Some(position));
+        assert_eq!(
+            document.position_to_offset(position),
+            fresh.position_to_offset(position)
+        );
+        assert_eq!(
+            document.line_range(position.line),
+            fresh.line_range(position.line)
+        );
     }
 }
 

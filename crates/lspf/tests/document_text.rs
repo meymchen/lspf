@@ -120,14 +120,18 @@ async fn opened(text: &str, encoding: Option<&str>) -> ServerJourney {
         "capabilities": encoding.map_or(json!({}), |encoding| json!({"general": {"positionEncodings": [encoding]}})),
     })).unwrap();
     let mut journey = ServerJourney::start_with(server, params).await.unwrap();
+    open_document(&mut journey, URI, 7, text);
+    journey
+}
+
+fn open_document(journey: &mut ServerJourney, uri: &str, version: i32, text: &str) {
     notify(
-        &mut journey,
+        journey,
         "textDocument/didOpen",
         json!({"textDocument": {
-            "uri": URI, "languageId": "text", "version": 7, "text": text,
+            "uri": uri, "languageId": "text", "version": version, "text": text,
         }}),
     );
-    journey
 }
 
 #[tokio::test]
@@ -162,6 +166,78 @@ async fn lines_preserve_content_and_omit_whole_terminators() {
 
 fn range(start_line: u32, start: u32, end_line: u32, end: u32) -> Value {
     json!({"start": {"line": start_line, "character": start}, "end": {"line": end_line, "character": end}})
+}
+
+#[tokio::test]
+async fn edits_joining_crlf_match_fresh_snapshots_and_keep_second_line_editable() {
+    const FRESH: &str = "file:///fresh.txt";
+    for (encoding, emoji, width) in [
+        ("utf-16", "", 0),
+        ("utf-8", "😀", 4),
+        ("utf-16", "😀", 2),
+        ("utf-32", "😀", 1),
+    ] {
+        let first = format!("a{emoji}");
+        let second = format!("{emoji}b");
+        let end = width + 1;
+        let expected = format!("{first}\r\n{second}");
+        let second_offset = first.len() + 2;
+        for (separator, edit, inserted) in [
+            ("\r", range(1, 0, 1, 0), "\n"),
+            ("\n", range(0, end, 0, end), "\r"),
+            ("\rX\n", range(1, 0, 1, 1), ""),
+        ] {
+            let initial = format!("{first}{separator}{second}");
+            let mut journey = opened(&initial, Some(encoding)).await;
+            notify(
+                &mut journey,
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":URI,"version":8},
+                    "contentChanges":[{"range":edit,"text":inserted}],
+                }),
+            );
+            open_document(&mut journey, FRESH, 8, &expected);
+            for (line, column, offset) in [
+                (0, end, first.len()),
+                (1, 0, second_offset),
+                (1, width, second_offset + emoji.len()),
+                (1, end, expected.len()),
+            ] {
+                let mut params = json!({
+                    "line":line, "lineMetadata":true, "coordinates":true,
+                    "position":position(line,column), "offset":offset,
+                    "range":range(1,width,1,end),
+                });
+                let edited = read(&mut journey, params.clone()).await;
+                params["uri"] = json!(FRESH);
+                let fresh = read(&mut journey, params).await;
+                assert_eq!(edited, fresh, "{encoding} {initial:?}");
+                assert_eq!(edited["text"], expected);
+                assert_eq!(edited["encoding"], encoding);
+                assert_eq!(edited["lineCount"], 2);
+                assert_eq!(edited["lineRange"], range(line, 0, line, end));
+                assert_eq!(edited["selection"], "b");
+                assert_eq!(edited["offsetAtPosition"], offset);
+                assert_eq!(edited["positionAtOffset"], position(line, column));
+            }
+
+            notify(
+                &mut journey,
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":URI,"version":9},
+                    "contentChanges":[{"range":range(1,width,1,end),"text":"new"}],
+                }),
+            );
+            let after = read(&mut journey, json!({"line":1,"lineMetadata":true})).await;
+            assert_eq!(after["text"], format!("{first}\r\n{emoji}new"));
+            assert_eq!(after["version"], 9);
+            assert_eq!(after["lineCount"], 2);
+            assert_eq!(after["lineRange"], range(1, 0, 1, width + 3));
+            journey.finish().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]
