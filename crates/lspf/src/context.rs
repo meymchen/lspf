@@ -7,7 +7,7 @@ use crate::documents::DocumentsView;
 use crate::error::ClientError;
 use crate::notebooks::NotebooksView;
 use crate::partial_result::{PartialResultRequest, PartialResultScope, PartialResultSink};
-use crate::progress::{ProgressHandle, ProgressOptions};
+use crate::progress::{ProgressHandle, ProgressOptions, WorkDoneScope};
 use crate::raw::RequestId;
 use crate::workspace::Workspace;
 
@@ -27,8 +27,25 @@ pub struct ServerContext {
     /// observes one — there is no workspace-less dispatch.
     pub(crate) workspace: Workspace,
     pub(crate) cancellation: Option<CancellationToken>,
-    pub(crate) work_done_token: Option<ProgressToken>,
-    pub(crate) partial_result_scope: Option<PartialResultScope>,
+    work_done: Option<WorkDoneScope>,
+    partial_result_scope: Option<PartialResultScope>,
+}
+
+/// Owned by the inbound registry, not by any one handler or context clone.
+pub(crate) struct RequestProgressGuard {
+    work_done: Option<WorkDoneScope>,
+    partial: Option<PartialResultScope>,
+}
+
+impl Drop for RequestProgressGuard {
+    fn drop(&mut self) {
+        if let Some(scope) = &self.work_done {
+            scope.finish();
+        }
+        if let Some(scope) = &self.partial {
+            scope.finish();
+        }
+    }
 }
 
 impl ServerContext {
@@ -44,7 +61,7 @@ impl ServerContext {
             client,
             workspace,
             cancellation: None,
-            work_done_token: None,
+            work_done: None,
             partial_result_scope: None,
         }
     }
@@ -56,7 +73,7 @@ impl ServerContext {
             client,
             workspace,
             cancellation: None,
-            work_done_token: None,
+            work_done: None,
             partial_result_scope: None,
         }
     }
@@ -67,7 +84,7 @@ impl ServerContext {
     }
 
     pub(crate) fn with_work_done_token(mut self, token: Option<ProgressToken>) -> Self {
-        self.work_done_token = token;
+        self.work_done = token.map(WorkDoneScope::new);
         self
     }
 
@@ -80,8 +97,13 @@ impl ServerContext {
         self
     }
 
-    pub(crate) fn partial_result_scope(&self) -> Option<PartialResultScope> {
-        self.partial_result_scope.clone()
+    pub(crate) fn progress_guard(&self) -> Option<RequestProgressGuard> {
+        (self.work_done.is_some() || self.partial_result_scope.is_some()).then(|| {
+            RequestProgressGuard {
+                work_done: self.work_done.clone(),
+                partial: self.partial_result_scope.clone(),
+            }
+        })
     }
 
     pub(crate) fn cancellation(&self) -> Option<&CancellationToken> {
@@ -123,14 +145,15 @@ impl ServerContext {
     ///
     /// Returns `Ok(None)` when the request carried no `workDoneToken`. When a
     /// token is present, this sends the begin notification directly on that
-    /// token without a `window/workDoneProgress/create` round trip.
+    /// token without a `window/workDoneProgress/create` round trip. The token
+    /// can be used once and expires before the response, even on cancellation.
     pub fn begin_progress(
         &self,
         options: ProgressOptions,
     ) -> Result<Option<ProgressHandle>, ClientError> {
-        self.work_done_token
-            .clone()
-            .map(|token| self.client.begin_progress_with_token(token, options))
+        self.work_done
+            .as_ref()
+            .map(|scope| scope.begin(&self.client, options))
             .transpose()
     }
 
@@ -417,10 +440,10 @@ mod tests {
     #[test]
     fn partial_result_scope_rejects_reports_after_request_completion() {
         let (ctx, mut out_rx) = partial_result_context(2);
-        let scope = ctx.partial_result_scope().unwrap();
+        let guard = ctx.progress_guard().unwrap();
         let sink = ctx.partial_results::<DocumentSymbolRequest>().unwrap();
 
-        scope.finish();
+        drop(guard);
 
         assert!(matches!(
             sink.report(DocumentSymbolPartialResponse::DocumentSymbolList(Vec::new())),

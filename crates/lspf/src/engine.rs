@@ -50,7 +50,6 @@ use crate::error::Error;
 use crate::failure::{ConnectionDirection, ConnectionFailureCategory, FailureReporter};
 use crate::file_provider::SharedFileProvider;
 use crate::notebooks::{NotebookMutationError, Notebooks};
-use crate::partial_result::PartialResultScope;
 use crate::progress::{ProgressCancel, ProgressRegistry};
 use crate::runtime::{Runtime, default_runtime, ensure_runtime_available};
 use crate::service::{IncomingCall, ServiceResult, UserLayer, UserService, build_service_stack};
@@ -1008,6 +1007,7 @@ where
                     established,
                 )
                 .with_work_done_token(work_done_token);
+                request.track_progress(ctx.progress_guard());
                 match hook
                     .invoke((Arc::clone(&self.state), ctx, params, request.cancellation()))
                     .instrument(request.span().clone())
@@ -1100,14 +1100,11 @@ where
         .with_cancellation(request.cancellation())
         .with_work_done_token(work_done_token)
         .with_partial_result(method.clone(), partial_result_token);
+        request.track_progress(ctx.progress_guard());
         let state = Arc::clone(&self.state);
         self.protocol
             .spawn_request(request, move |handler_timeout| async move {
                 let call = IncomingCall::request(method, id, params, ctx, state, handler_timeout);
-                // Cancellation and deadline drop this future before the
-                // session answers, so the sink closes before the response in
-                // every ending.
-                let _partial_results = FinishOnDrop(call.context().partial_result_scope());
                 service.call(call).await
             });
     }
@@ -1125,17 +1122,6 @@ where
         self.documents.clear();
         self.notebooks.clear();
         end
-    }
-}
-
-/// Ends a request's partial-result sink when the handler future is dropped.
-struct FinishOnDrop(Option<PartialResultScope>);
-
-impl Drop for FinishOnDrop {
-    fn drop(&mut self) {
-        if let Some(scope) = &self.0 {
-            scope.finish();
-        }
     }
 }
 

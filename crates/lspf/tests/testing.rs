@@ -151,6 +151,99 @@ async fn server_journey_sends_shutdown_and_exit_without_params() {
 }
 
 #[tokio::test]
+async fn adopted_progress_expires_at_the_response_even_when_the_token_is_reused() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = Server::builder(())
+        .request::<AdoptWorkDoneToken, _, _>(move |_, ctx: ServerContext, params, _| {
+            let tx = tx.clone();
+            async move {
+                let handle = ctx
+                    .begin_progress(ProgressOptions::new("Find"))
+                    .unwrap()
+                    .unwrap();
+                tx.send((ctx, handle)).unwrap();
+                if params["wait"] == true {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Value::Null)
+            }
+        })
+        .build()
+        .unwrap();
+    let mut journey = ServerJourney::start(server).await.unwrap();
+    let peer = journey.peer();
+    let request = |id, wait| RawMessage::Request {
+        id: RequestId::Number(id),
+        method: Cow::Borrowed(AdoptWorkDoneToken::METHOD),
+        params: Bytes::from(json!({"workDoneToken":"find", "wait":wait}).to_string()),
+    };
+    peer.send(request(2, false)).unwrap();
+    assert_eq!(peer.recv().await.unwrap().method(), Some("$/progress"));
+    assert_eq!(peer.recv().await.unwrap().id(), Some(&RequestId::Number(2)));
+    let (old_ctx, old) = rx.recv().await.unwrap();
+    assert!(old.report(None, None).is_err());
+    assert!(
+        old_ctx
+            .begin_progress(ProgressOptions::new("Late"))
+            .is_err()
+    );
+
+    peer.send(request(3, true)).unwrap();
+    assert_eq!(peer.recv().await.unwrap().method(), Some("$/progress"));
+    let (_, current) = rx.recv().await.unwrap();
+    assert!(old.end(None).is_err());
+    current.report(None, Some(50)).unwrap();
+    assert_eq!(peer.recv().await.unwrap().method(), Some("$/progress"));
+    peer.send(RawMessage::Notification {
+        method: Cow::Borrowed("$/cancelRequest"),
+        params: Bytes::from_static(br#"{"id":3}"#),
+    })
+    .unwrap();
+    assert!(matches!(peer.recv().await.unwrap(), RawMessage::Response {
+        id: RequestId::Number(3), result: Err(error)
+    } if error.code == -32800));
+    assert!(current.end(None).is_err());
+    assert_eq!(journey.finish().await.unwrap(), Outcome::Exit { code: 0 });
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_requests_expire_even_unused_work_done_tokens() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = Server::builder(())
+        .request::<AdoptWorkDoneToken, _, _>(move |_, ctx: ServerContext, params, _| {
+            tx.send(ctx.clone()).unwrap();
+            async move {
+                match params["ending"].as_str().unwrap() {
+                    "panic" => panic!("handler failed"),
+                    "timeout" => std::future::pending().await,
+                    _ => Err(LspError::ContentModified),
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    let mut journey = ServerJourney::start(server).await.unwrap();
+    let peer = journey.peer();
+    for (ending, code) in [("error", -32801), ("panic", -32603), ("timeout", -32802)] {
+        peer.send(RawMessage::Request {
+            id: RequestId::Number(4),
+            method: Cow::Borrowed(AdoptWorkDoneToken::METHOD),
+            params: Bytes::from(json!({"workDoneToken": 7, "ending": ending}).to_string()),
+        })
+        .unwrap();
+        assert!(matches!(peer.recv().await.unwrap(), RawMessage::Response {
+            id: RequestId::Number(4), result: Err(error)
+        } if error.code == code));
+        let ctx = rx.recv().await.unwrap();
+        assert!(matches!(
+            ctx.begin_progress(ProgressOptions::new("Late")),
+            Err(ClientError::Progress(lspf::ProgressError::AlreadyEnded))
+        ));
+    }
+    assert_eq!(journey.finish().await.unwrap(), Outcome::Exit { code: 0 });
+}
+
+#[tokio::test]
 async fn server_context_adopts_the_requests_work_done_token() {
     let server = Server::builder(())
         .request::<AdoptWorkDoneToken, _, _>(

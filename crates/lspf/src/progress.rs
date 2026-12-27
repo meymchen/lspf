@@ -16,7 +16,6 @@
 //! against it, and session close clears it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gen_lsp_types::{
@@ -248,6 +247,46 @@ impl ProgressOptions {
     }
 }
 
+/// A request token may be used once, even across cloned ServerContexts.
+/// Completion and begin share this lock so a late begin cannot escape cleanup.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkDoneScope(Arc<Mutex<WorkDoneState>>);
+
+#[derive(Debug)]
+enum WorkDoneState {
+    Ready(ProgressToken),
+    Begun(SharedProgress),
+    Finished,
+}
+
+impl WorkDoneScope {
+    pub(crate) fn new(token: ProgressToken) -> Self {
+        Self(Arc::new(Mutex::new(WorkDoneState::Ready(token))))
+    }
+
+    pub(crate) fn begin(
+        &self,
+        client: &ClientHandle,
+        options: ProgressOptions,
+    ) -> Result<ProgressHandle, ClientError> {
+        let mut state = self.0.lock().unwrap();
+        let WorkDoneState::Ready(token) = &*state else {
+            return Err(ProgressError::AlreadyEnded.into());
+        };
+        let handle = client.begin_progress_with_token(token.clone(), options)?;
+        *state = WorkDoneState::Begun(handle.shared.clone());
+        Ok(handle)
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let WorkDoneState::Begun(progress) = &*state {
+            progress.expire();
+        }
+        *state = WorkDoneState::Finished;
+    }
+}
+
 /// The shared state behind one [`ProgressHandle`].
 ///
 /// Cloning is crate-internal: tests and the protocol engine's
@@ -266,7 +305,16 @@ struct SharedInner {
     token: ProgressToken,
     cancellable: bool,
     cancellation: CancellationToken,
-    ended: AtomicBool,
+    // Hold through enqueue so expiry cannot race a report past the response.
+    ended: Mutex<bool>,
+}
+
+impl std::fmt::Debug for SharedProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedProgress")
+            .field(&self.inner.token)
+            .finish()
+    }
 }
 
 impl SharedProgress {
@@ -284,13 +332,21 @@ impl SharedProgress {
                 token,
                 cancellable,
                 cancellation,
-                ended: AtomicBool::new(false),
+                ended: Mutex::new(false),
             }),
         }
     }
 
-    fn is_ended(&self) -> bool {
-        self.inner.ended.load(Ordering::SeqCst)
+    /// Only the first owner to finish may remove the registry entry. The
+    /// same token may already belong to another request on subsequent drops.
+    fn expire(&self) -> bool {
+        let mut ended = self.inner.ended.lock().unwrap();
+        if *ended {
+            return false;
+        }
+        *ended = true;
+        self.inner.registry.remove(&self.inner.token);
+        true
     }
 
     /// Enqueue one work-done report notification for the token.
@@ -302,7 +358,8 @@ impl SharedProgress {
     /// [`ProgressError::InvalidPercentage`]; percentages are otherwise sent as
     /// given, with no monotonicity enforcement.
     fn report(&self, message: Option<String>, percentage: Option<u32>) -> Result<(), ClientError> {
-        if self.is_ended() {
+        let ended = self.inner.ended.lock().unwrap();
+        if *ended {
             return Err(ProgressError::AlreadyEnded.into());
         }
         if self.inner.cancellation.is_cancelled() {
@@ -334,9 +391,11 @@ impl SharedProgress {
     /// whether it succeeded or failed. A cancelled handle still ends — the
     /// application decides the final message.
     fn end(&self, message: Option<String>) -> Result<(), ClientError> {
-        if self.inner.ended.swap(true, Ordering::SeqCst) {
+        let mut ended = self.inner.ended.lock().unwrap();
+        if *ended {
             return Err(ProgressError::AlreadyEnded.into());
         }
+        *ended = true;
         let result = self.inner.client.notify_logged::<Progress>(ProgressParams {
             token: self.inner.token.clone(),
             value: progress_value(WorkDoneProgressEnd { message }),
@@ -350,6 +409,8 @@ impl SharedProgress {
 /// with a server-allocated token by [`ClientHandle::begin_progress`] or with
 /// the inbound request's token by
 /// [`ServerContext::begin_progress`](crate::ServerContext::begin_progress).
+/// A request token expires when the request completes. Subsequent reports
+/// and attempts to end it return [`ProgressError::AlreadyEnded`].
 ///
 /// The handle reports through [`ProgressHandle::report`] and finishes through
 /// [`ProgressHandle::end`], which consumes it. Dropping an active handle
@@ -427,8 +488,7 @@ impl Drop for ProgressHandle {
         // No I/O here: an active handle that was never ended loses its token
         // registration and logs a warning, but no implicit end notification is
         // sent — the connection may already be closing.
-        if !self.shared.is_ended() {
-            self.shared.inner.registry.remove(&self.shared.inner.token);
+        if self.shared.expire() {
             warn!(
                 token = ?self.shared.inner.token,
                 "progress handle dropped without end; token removed, no end notification sent"
@@ -438,7 +498,7 @@ impl Drop for ProgressHandle {
 }
 
 impl ClientHandle {
-    pub(crate) fn begin_progress_with_token(
+    fn begin_progress_with_token(
         &self,
         token: ProgressToken,
         options: ProgressOptions,

@@ -26,6 +26,7 @@ use crate::LspError;
 use crate::client::ClientHandle;
 pub(crate) use crate::client::{OutboundQueue, OutboundRegistry};
 use crate::codec::encode_body;
+use crate::context::RequestProgressGuard;
 use crate::failure::{ConnectionDirection, ConnectionFailureCategory, FailureReporter};
 use crate::raw::{JsonRpcError, RawMessage, RequestId};
 use crate::resource_policy::ResourcePolicy;
@@ -130,6 +131,18 @@ impl AdmittedRequest {
     /// cancellable by the peer, so its token fires only on close.
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.cancellation.clone()
+    }
+
+    /// The winning completion path owns cleanup. In particular, cancellation
+    /// can answer on the read loop before the handler task is dropped.
+    pub(crate) fn track_progress(&self, guard: Option<RequestProgressGuard>) {
+        let Some(guard) = guard else { return };
+        let mut inner = self.gate.inbound.inner.lock().unwrap();
+        if let Some(entry) = inner.entries.get_mut(self.id())
+            && entry.generation == self.reservation().generation
+        {
+            entry.progress = Some(Box::new(guard));
+        }
     }
 
     /// Answer now. Does nothing if cancellation or close answered first.
@@ -885,6 +898,7 @@ struct InboundEntry {
     method: String,
     started: Instant,
     generation: RequestGeneration,
+    progress: Option<Box<RequestProgressGuard>>,
     /// `None` for `initialize`, the one request that is not cancellable.
     cancellation: Option<CancellationToken>,
     _permit: Arc<OwnedPermit>,
@@ -1058,6 +1072,7 @@ impl InboundRegistry {
                 method: method.to_string(),
                 started,
                 generation,
+                progress: None,
                 cancellation: cancellation.clone(),
                 _permit: Arc::clone(&permit),
             },
@@ -1108,13 +1123,14 @@ impl InboundRegistry {
             let mut inner = self.inner.lock().unwrap();
             match inner.entries.get(&reservation.id) {
                 Some(entry) if entry.generation == reservation.generation => {
-                    inner.entries.remove(&reservation.id);
-                    Some(inner.entries.len())
+                    let entry = inner.entries.remove(&reservation.id).unwrap();
+                    Some((inner.entries.len(), entry))
                 }
                 _ => None,
             }
         };
-        if let Some(current) = current {
+        if let Some((current, entry)) = current {
+            drop(entry);
             let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_claim));
             self.trace.resource_budget(
                 Resource::InboundRequests,
@@ -1151,6 +1167,7 @@ impl InboundRegistry {
             entry.map(|entry| (entry, inner.entries.len()))
         };
         claimed.map(|(entry, current)| {
+            drop(entry.progress);
             self.trace.resource_budget(
                 Resource::InboundRequests,
                 ResourceAction::Release,
@@ -1207,6 +1224,7 @@ impl InboundRegistry {
             if let Some(cancellation) = entry.cancellation {
                 cancellation.cancel();
             }
+            drop(entry.progress);
             enqueue_encoded(out_tx, id, Err(LspError::RequestCancelled));
         }
     }
