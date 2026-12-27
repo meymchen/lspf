@@ -628,6 +628,44 @@ async fn client_initialize_write_failure_completes_without_a_deadline_or_reader_
     );
 }
 
+#[tokio::test]
+async fn dropping_an_in_flight_shutdown_disconnects_every_clone() {
+    let mut client = ConnectedClient::start(Client::builder(ClientCapabilities::default())).await;
+    let server = client.server.clone();
+    drop(server.shutdown()); // An unpolled future must not start shutdown.
+    let mut shutdown = Box::pin(server.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    let id = client.recv_request_id("shutdown").await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, shutdown)
+            .await
+            .is_err()
+    );
+    client.send(response(id.clone(), Value::Null));
+
+    assert!(matches!(
+        client.server.shutdown().await,
+        Err(ClientError::InvalidLifecycle {
+            state: "disconnected",
+            ..
+        })
+    ));
+    assert!(server.exit().is_err());
+    let RawMessage::Notification { method, params } = client.recv().await else {
+        panic!("expected shutdown cancellation");
+    };
+    assert_eq!(method, "$/cancelRequest");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&params).unwrap(),
+        json!({"id":id})
+    );
+    assert_eq!(
+        client.serving.await.unwrap().unwrap(),
+        Outcome::TransportClosed
+    );
+    assert!(client.outgoing.try_recv().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_shutdown_timeout_restores_running_and_allows_retry() {
     let mut client = ConnectedClient::start(

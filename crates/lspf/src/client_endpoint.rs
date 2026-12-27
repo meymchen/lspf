@@ -440,10 +440,25 @@ impl ServerHandle {
     ///
     /// Success cancels every other pending request and reverse request. Only
     /// [`Self::exit`] or [`Self::disconnect`] remains valid afterwards.
+    /// Dropping this future before polling it does nothing. Dropping it while
+    /// awaiting the peer disconnects every clone: the peer may already have
+    /// shut down. A returned timeout still permits a retry.
     pub async fn shutdown(&self) -> std::result::Result<(), ClientError> {
+        struct DisconnectOnDrop<'a>(Option<&'a ServerHandle>);
+
+        impl Drop for DisconnectOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(server) = self.0 {
+                    server.disconnect();
+                }
+            }
+        }
+
         self.lifecycle.begin_shutdown()?;
+        let mut guard = DisconnectOnDrop(Some(self));
         let result = self.inner.request::<Shutdown>(()).await;
         self.lifecycle.finish_shutdown(&result);
+        guard.0 = None;
         result
     }
 
