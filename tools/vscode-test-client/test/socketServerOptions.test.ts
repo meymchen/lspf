@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 
 import * as net from 'node:net';
 
@@ -38,7 +38,9 @@ function fakeServer(): any {
     const server: any = new EventEmitter();
     server.stdout = new EventEmitter();
     server.stderr = new EventEmitter();
+    server.pid = 123;
     server.exitCode = null;
+    server.signalCode = null;
     server.killed = false;
     server.kill = () => {
         server.killed = true;
@@ -193,8 +195,98 @@ test('retries the connection while the server is still binding its port', async 
     assert.equal(transports.reader, socket);
 });
 
+for (const name of ['tcp', 'websocket'] as const) {
+    const watchdog = { timeout: 2_000 };
+    test(`${name}: exit interrupts a pending dial and closes a late socket`, watchdog, async () => {
+        const child = fakeServer();
+        let connect!: (socket: any) => void;
+        const dial = () => new Promise<any>((resolve) => {
+            connect = resolve;
+        });
+        const host = hostWith({ connectTcp: dial, connectWebSocket: dial }, child);
+        const session = createSocketSession('/server', socketTransport(name), {}, () => {}, host);
+        const startup = session.serverOptions();
+        child.exitCode = 42;
+        child.emit('exit', 42, null);
+        await assert.rejects(startup, /code 42/);
+        assert.equal(child.killed, false);
+        assert.equal(child.listenerCount('exit'), 0);
+        assert.equal(child.listenerCount('error'), 0);
+        let closed = 0;
+        const close = () => { closed++; };
+        connect(name === 'tcp' ? { destroy: close } : { terminate: close });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(closed, 1);
+    });
+
+    test(`${name}: signal exit stops a pending retry delay`, watchdog, async () => {
+        const child = fakeServer();
+        let attempts = 0;
+        const dial = async () => {
+            attempts++;
+            throw new Error('refused');
+        };
+        let resume!: () => void;
+        let timer: AbortSignal | undefined;
+        const host = hostWith({
+            connectTcp: dial,
+            connectWebSocket: dial,
+            delay: (_, signal) => new Promise<void>((resolve) => {
+                timer = signal;
+                resume = resolve;
+                child.signalCode = 'SIGTERM';
+                child.emit('exit', null, 'SIGTERM');
+            }),
+        }, child);
+        const session = createSocketSession('/server', socketTransport(name), {}, () => {}, host);
+        await assert.rejects(session.serverOptions(), /SIGTERM/);
+        assert.equal(timer?.aborted, true);
+        resume();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(attempts, 1);
+        assert.equal(child.killed, false);
+    });
+
+    test(`${name}: spawn errors and disposal stop startup`, watchdog, async () => {
+        for (const reason of ['error', 'dispose']) {
+            const child = fakeServer();
+            const dial = () => new Promise<never>(() => {});
+            const host = hostWith({ connectTcp: dial, connectWebSocket: dial }, child);
+            const session = createSocketSession('/server', socketTransport(name), {}, () => {}, host);
+            const startup = session.serverOptions();
+            if (reason === 'error') {
+                const error = new Error('spawn failed');
+                child.emit('error', error);
+                await assert.rejects(startup, (failure) => failure === error);
+            } else {
+                session.dispose();
+                await assert.rejects(startup, /disposed/);
+            }
+            assert.equal(child.killed, true);
+            assert.equal(child.listenerCount('error'), 0);
+            assert.equal(child.listenerCount('exit'), 0);
+            assert.equal(child.stdout.listenerCount('data'), 0);
+            assert.equal(child.stderr.listenerCount('data'), 0);
+        }
+    });
+}
+
+test('immediate disposal handles a spawn error arriving on the next tick', async () => {
+    const session = createSocketSession(
+        `${process.execPath}.lspf-missing`,
+        socketTransport('tcp'),
+        {},
+        () => {},
+    );
+    const startup = session.serverOptions();
+    session.dispose();
+    await assert.rejects(startup, /disposed/);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+});
+
 test('gives up once the connect deadline passes', async () => {
     let clock = 0;
+    const child = fakeServer();
     const session = createSocketSession(
         '/x/native_tcp',
         socketTransport('tcp'),
@@ -208,10 +300,11 @@ test('gives up once the connect deadline passes', async () => {
                 clock += 10_000;
             },
             now: () => clock,
-        }),
+        }, child),
     );
 
     await assert.rejects(session.serverOptions(), /ECONNREFUSED/);
+    assert.equal(child.killed, true);
 });
 
 test('forwards the server output that would otherwise be invisible', async () => {
@@ -226,6 +319,9 @@ test('forwards the server output that would otherwise be invisible', async () =>
     );
 
     await session.serverOptions();
+    assert.equal(server.killed, false);
+    assert.equal(server.listenerCount('exit'), 0);
+    assert.equal(server.listenerCount('error'), 0);
     server.stderr.emit('data', Buffer.from('tracing span\n'));
 
     assert.deepEqual(lines, ['tracing span\n']);
@@ -248,10 +344,12 @@ test('the default host reports a TCP port nothing is listening on', async () => 
     const listener = await boundPort();
     await listener.close();
 
+    const { signal } = new AbortController();
     await assert.rejects(
-        defaultSocketHost.connectTcp(dialable('tcp', listener.port)),
+        defaultSocketHost.connectTcp(dialable('tcp', listener.port), signal),
         (error: NodeJS.ErrnoException) => error.code === 'ECONNREFUSED',
     );
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
 });
 
 test('the default host completes a WebSocket handshake', async () => {

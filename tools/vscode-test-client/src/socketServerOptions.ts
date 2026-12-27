@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import * as net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // The socket adapters use the common JSON-RPC API exposed at the package root,
 // which resolves in both the compiled extension and the native ESM tests.
@@ -30,46 +31,51 @@ export interface SocketSession {
 
 export interface SocketHost {
     spawnServer(binary: string, env: NodeJS.ProcessEnv): ChildProcess;
-    connectTcp(address: ServerAddress): Promise<net.Socket>;
-    connectWebSocket(transport: SocketTransport): Promise<WebSocket>;
-    delay(ms: number): Promise<void>;
+    connectTcp(address: ServerAddress, signal?: AbortSignal): Promise<net.Socket>;
+    connectWebSocket(transport: SocketTransport, signal?: AbortSignal): Promise<WebSocket>;
+    delay(ms: number, signal?: AbortSignal): Promise<void>;
     now(): number;
 }
 
 export const defaultSocketHost: SocketHost = {
     spawnServer: (binary, env) =>
         spawn(binary, [], { env, stdio: ['ignore', 'pipe', 'pipe'] }),
-    connectTcp: (address) =>
+    connectTcp: (address, signal) =>
         new Promise((resolve, reject) => {
+            signal?.throwIfAborted();
             const socket = net.createConnection({
                 host: address.host,
                 port: address.port,
             });
+            // The net.Socket signal option retains an abort listener across
+            // failed dials. Only subscribe for the lifetime of this attempt.
+            const abort = () => socket.destroy(signal?.reason);
+            const onError = (error: Error) => {
+                signal?.removeEventListener('abort', abort);
+                reject(error);
+            };
+            signal?.addEventListener('abort', abort, { once: true });
             socket.once('connect', () => {
                 socket.setNoDelay(true);
-                socket.removeListener('error', reject);
+                signal?.removeEventListener('abort', abort);
+                socket.off('error', onError);
                 resolve(socket);
             });
-            socket.once('error', (error) => {
-                socket.destroy();
-                reject(error);
-            });
+            socket.once('error', onError);
         }),
-    connectWebSocket: (transport) =>
+    connectWebSocket: (transport, signal) =>
         new Promise((resolve, reject) => {
             const socket = new WebSocket(
                 `ws://${transport.host}:${transport.port}`,
+                { signal },
             );
             socket.once('open', () => {
-                socket.removeListener('error', reject);
+                socket.off('error', reject);
                 resolve(socket);
             });
-            socket.once('error', (error) => {
-                socket.terminate();
-                reject(error);
-            });
+            socket.once('error', reject);
         }),
-    delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    delay: (ms, signal) => delay(ms, undefined, { signal }),
     now: () => Date.now(),
 };
 
@@ -176,47 +182,76 @@ export function createSocketSession(
     onServerOutput: (line: string) => void,
     host: SocketHost = defaultSocketHost,
 ): SocketSession {
-    let server: ChildProcess | undefined;
+    let dispose: () => void = () => {};
 
-    const serverOptions = async (): Promise<StreamInfo | MessageTransports> => {
-        server = host.spawnServer(binary, env);
-        // The server's stderr carries its tracing spans. stdout is unused by a
-        // socket adapter but is forwarded too, so nothing is silently dropped.
-        server.stderr?.on('data', (chunk: Buffer) => onServerOutput(chunk.toString()));
-        server.stdout?.on('data', (chunk: Buffer) => onServerOutput(chunk.toString()));
+    const serverOptions = () => new Promise<StreamInfo | MessageTransports>((resolve, reject) => {
+        const server = host.spawnServer(binary, env);
+        const startup = new AbortController();
+        const { signal } = startup;
+        const forward = (chunk: Buffer) => onServerOutput(chunk.toString());
+        server.stderr?.on('data', forward);
+        server.stdout?.on('data', forward);
 
-        const deadline = host.now() + CONNECT_TIMEOUT_MS;
-        if (transport.name === 'tcp') {
-            // TCP carries `Content-Length` framing, which is exactly what
-            // `StreamInfo` makes the client apply.
-            const socket = await connectWithRetry(
-                () => host.connectTcp(transport),
-                host,
-                deadline,
-            );
-            return { reader: socket, writer: socket };
-        }
-
-        const socket = await connectWithRetry(
-            () => host.connectWebSocket(transport),
-            host,
-            deadline,
-        );
-        return {
-            reader: new WebSocketMessageReader(socket),
-            writer: new WebSocketMessageWriter(socket),
-        };
-    };
-
-    return {
-        serverOptions,
-        dispose: () => {
-            if (server && server.exitCode === null) {
+        const stop = () => {
+            dispose = () => {};
+            server.stderr?.off('data', forward);
+            server.stdout?.off('data', forward);
+            if (server.exitCode === null && server.signalCode === null) {
                 server.kill();
             }
-            server = undefined;
-        },
-    };
+        };
+        const onExit = (code: number | null, reason: NodeJS.Signals | null) => {
+            const status = code === null ? `signal ${reason}` : `code ${code}`;
+            fail(new Error(`${binary} exited before connecting (${status})`));
+        };
+        const detach = () => {
+            server.off('exit', onExit);
+            // A failed spawn has no PID. Node emits its error on the next
+            // tick, even if dispose() ran synchronously after serverOptions().
+            if (server.pid === undefined) {
+                process.nextTick(() => server.off('error', fail));
+            } else {
+                server.off('error', fail);
+            }
+        };
+        const fail = (error: unknown) => {
+            if (signal.aborted) return;
+            detach();
+            reject(error);
+            startup.abort(error);
+            stop();
+        };
+        const connected = (transports: StreamInfo | MessageTransports) => {
+            detach();
+            dispose = stop;
+            resolve(transports);
+        };
+        server.once('error', fail);
+        server.once('exit', onExit);
+        dispose = () => fail(new Error('Socket session disposed during startup'));
+
+        // An injected dialer may finish even after cancellation. Never hand
+        // its socket to the client once the child has lost the startup race.
+        const deadline = host.now() + CONNECT_TIMEOUT_MS;
+        if (transport.name === 'tcp') {
+            connectWithRetry(() => host.connectTcp(transport, signal), host, deadline, signal)
+                .then((socket) => {
+                    if (signal.aborted) socket.destroy();
+                    else connected({ reader: socket, writer: socket });
+                }, fail);
+        } else {
+            connectWithRetry(() => host.connectWebSocket(transport, signal), host, deadline, signal)
+                .then((socket) => {
+                    if (signal.aborted) socket.terminate();
+                    else connected({
+                        reader: new WebSocketMessageReader(socket),
+                        writer: new WebSocketMessageWriter(socket),
+                    });
+                }, fail);
+        }
+    });
+
+    return { serverOptions, dispose: () => dispose() };
 }
 
 /**
@@ -255,15 +290,18 @@ async function connectWithRetry<T>(
     connect: () => Promise<T>,
     host: Pick<SocketHost, 'delay' | 'now'>,
     deadline: number,
+    signal?: AbortSignal,
 ): Promise<T> {
     for (;;) {
+        signal?.throwIfAborted();
         try {
             return await connect();
         } catch (error) {
+            signal?.throwIfAborted();
             if (host.now() >= deadline) {
                 throw error;
             }
-            await host.delay(RETRY_DELAY_MS);
+            await host.delay(RETRY_DELAY_MS, signal);
         }
     }
 }
