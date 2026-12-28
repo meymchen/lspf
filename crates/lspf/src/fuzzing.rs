@@ -254,18 +254,29 @@ pub fn position_conversion(data: &[u8]) {
         PositionEncoding::Utf16,
     ] {
         let document = Document::provider_snapshot(uri.clone(), text.clone(), encoding);
-        for offset in text
-            .char_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(text.len()))
-        {
+        for offset in 0..=text.len() {
             let position = document
                 .offset_to_position(offset)
-                .expect("in-range character boundary has a position");
-            if let Some(roundtrip) = document.position_to_offset(position) {
-                assert_eq!(offset, roundtrip, "position conversion did not round-trip");
-            }
+                .expect("in-range offset has a position");
+            let roundtrip = document
+                .position_to_offset(position)
+                .expect("a converted position is valid");
+            // Boundaries round-trip; an offset inside a scalar snaps to its
+            // start and one between CR and LF to the CR, the line's end.
+            let bytes = text.as_bytes();
+            let inside_crlf =
+                offset > 0 && bytes[offset - 1] == b'\r' && bytes.get(offset) == Some(&b'\n');
+            let expected = if inside_crlf {
+                offset - 1
+            } else {
+                text.floor_char_boundary(offset)
+            };
+            assert_eq!(
+                roundtrip, expected,
+                "position conversion did not round-trip"
+            );
         }
+        assert_eq!(document.offset_to_position(text.len() + 1), None);
 
         if data.len() >= 8 {
             let position = Position::new(read_u32(&data[..4]), read_u32(&data[4..8]));

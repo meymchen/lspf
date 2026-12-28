@@ -117,7 +117,11 @@ also return the whole snapshot. Valid empty selections still return empty text.
 End-of-line immediately before the terminator is valid. Word lookup returns
 `None` for invalid positions or when neither adjacent character is accepted.
 Invalid input is never clamped and never mutates the snapshot. `position_to_offset(position)` and `offset_to_position(offset)`
-use the retained encoding and preserve their existing conversion behavior.
+use the retained encoding and the same line model: `position_to_offset` returns
+`None` for the positions a text read treats as invalid. `offset_to_position`
+maps an offset inside a scalar to that scalar's start and an offset inside a
+line terminator, such as between CR and LF, to the end of the line content; it
+returns `None` only past the end of the snapshot.
 
 Results borrow from the retained `Document` when possible or own their
 selected text; borrowing is an optimization, not a guarantee. They hold no
