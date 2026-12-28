@@ -6,17 +6,22 @@ description: Test servers and clients with in-memory peers and deterministic dea
 Enable the native-only `testing` feature in development dependencies to run a
 real lspf endpoint without sockets or child processes:
 
+<!-- #region dependencies -->
 ```toml
 [dev-dependencies]
+bytes = "1"
 lspf = { version = "1.0.0", default-features = false, features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
+<!-- #endregion -->
 
 `MemoryTransport::pair` returns the Transport supplied to the endpoint and a
 `ScriptedPeer` retained by the test. Messages sent in either direction are
 cloned into one `WireCapture`, whose zero-based sequence numbers preserve the
-order in which traffic crossed the Transport seam.
+order in which messages crossed the transport. Save this as `tests/traffic.rs`
+and run `cargo test --test traffic`:
 
+<!-- #region traffic -->
 ```rust
 use std::borrow::Cow;
 
@@ -24,28 +29,30 @@ use bytes::Bytes;
 use lspf::testing::{MemoryTransport, WireDirection};
 use lspf::{RawMessage, Transport, TransportReader, TransportWriter};
 
-# async fn example() {
-let (transport, mut peer) = MemoryTransport::pair();
-let capture = peer.capture();
-let (mut reader, mut writer) = transport.split();
+#[tokio::test]
+async fn capture_both_directions() {
+    let (transport, mut peer) = MemoryTransport::pair();
+    let capture = peer.capture();
+    let (mut reader, mut writer) = transport.split();
 
-peer.send(RawMessage::Notification {
-    method: Cow::Borrowed("test/inbound"),
-    params: Bytes::from_static(b"{}"),
-}).unwrap();
-assert_eq!(reader.recv().await.unwrap().method(), Some("test/inbound"));
+    peer.send(RawMessage::Notification {
+        method: Cow::Borrowed("test/inbound"),
+        params: Bytes::from_static(b"{}"),
+    }).unwrap();
+    assert_eq!(reader.recv().await.unwrap().method(), Some("test/inbound"));
 
-writer.send(RawMessage::Notification {
-    method: Cow::Borrowed("test/outbound"),
-    params: Bytes::from_static(b"{}"),
-}).await.unwrap();
-assert_eq!(peer.recv().await.unwrap().method(), Some("test/outbound"));
+    writer.send(RawMessage::Notification {
+        method: Cow::Borrowed("test/outbound"),
+        params: Bytes::from_static(b"{}"),
+    }).await.unwrap();
+    assert_eq!(peer.recv().await.unwrap().method(), Some("test/outbound"));
 
-let traffic = capture.snapshot();
-assert_eq!(traffic[0].direction(), WireDirection::PeerToEndpoint);
-assert_eq!(traffic[1].direction(), WireDirection::EndpointToPeer);
-# }
+    let traffic = capture.snapshot();
+    assert_eq!(traffic[0].direction(), WireDirection::PeerToEndpoint);
+    assert_eq!(traffic[1].direction(), WireDirection::EndpointToPeer);
+}
 ```
+<!-- #endregion -->
 
 `ServerJourney::start` drives a Server through initialize and initialized;
 `finish` sends shutdown and exit and returns its `Outcome`. `ClientJourney`

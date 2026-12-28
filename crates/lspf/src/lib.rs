@@ -224,6 +224,9 @@ mod markdown {
     #[doc = include_str!("../../../README.md")]
     pub struct Readme;
 
+    #[doc = include_str!("../../../website/src/content/docs/en/getting-started.md")]
+    pub struct GettingStarted;
+
     #[doc = include_str!("../../../website/src/content/docs/en/guides/features-and-workspace.md")]
     pub struct FeaturesAndWorkspaceGuide;
 

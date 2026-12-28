@@ -3,15 +3,19 @@ title: 功能示例服务器
 description: 运行一组小型语言服务器，分别观察不同 LSP 功能的实现。
 ---
 
-每个示例都是可以运行的 stdio 语言服务器。解析器刻意保持简单，方便你把注意力放在协议交互上。
+语言功能示例使用 stdio，解析器尽量保持简单，方便你关注协议交互。传输示例还演示了套接字和 Worker。
 
 ## 运行示例
 
-```console
+使用 Rust 1.98 或更高版本，在 lspf 仓库根目录运行示例。如果已经克隆仓库，请跳过前两条命令：
+
+```bash
+git clone https://github.com/meymchen/lspf.git
+cd lspf
 cargo run -p lspf --example hover
 ```
 
-进程会等待来自标准输入的 LSP 客户端。在本仓库的 VS Code 中运行 `Run LSP example client (select example)`，可以启动连接到所选示例的 Extension Development Host。
+进程会等待标准输入中的 LSP 消息。要在 VS Code 中体验，可以直接打开本仓库，启动 `Run LSP example client (select example)` 并选择 `hover`。在弹出的扩展开发窗口中打开已保存的 `.txt` 文件，将鼠标悬停在只含 `2026-09-23` 的一行上，就会看到同一日期的多种格式。
 
 所有示例都把日志写入 stderr，因为 stdout 承载 LSP 线路协议。`RUST_LOG` 用于选择事件；`RUST_LOG=lspf=trace` 会启用完整框架跟踪。`LSPF_LOG_FORMAT=json` 会让每行包含一个机器可读事件，其他值则输出纯文本。
 

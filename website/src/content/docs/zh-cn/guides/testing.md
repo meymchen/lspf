@@ -5,43 +5,11 @@ description: 使用内存对端和确定性截止时间测试服务器与客户�
 
 在开发依赖中启用仅支持原生目标的 `testing` 功能，就能在不使用套接字或子进程的情况下运行真实 lspf 端点：
 
-```toml
-[dev-dependencies]
-lspf = { version = "1.0.0", default-features = false, features = ["testing"] }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
-```
+<!-- @include: ../../en/guides/testing.md#dependencies -->
 
-`MemoryTransport::pair` 返回交给端点的 Transport，以及由测试保留的 `ScriptedPeer`。两个方向发送的消息都会复制到同一个 `WireCapture`；从零开始的序号保留消息穿过 Transport 边界时的顺序。
+`MemoryTransport::pair` 返回两个对象：端点使用的传输通道和测试控制的 `ScriptedPeer`。`WireCapture` 按消息通过通道的顺序记录两个方向的消息，序号从零开始。把下面的代码保存为 `tests/traffic.rs`，运行 `cargo test --test traffic`：
 
-```rust
-use std::borrow::Cow;
-
-use bytes::Bytes;
-use lspf::testing::{MemoryTransport, WireDirection};
-use lspf::{RawMessage, Transport, TransportReader, TransportWriter};
-
-# async fn example() {
-let (transport, mut peer) = MemoryTransport::pair();
-let capture = peer.capture();
-let (mut reader, mut writer) = transport.split();
-
-peer.send(RawMessage::Notification {
-    method: Cow::Borrowed("test/inbound"),
-    params: Bytes::from_static(b"{}"),
-}).unwrap();
-assert_eq!(reader.recv().await.unwrap().method(), Some("test/inbound"));
-
-writer.send(RawMessage::Notification {
-    method: Cow::Borrowed("test/outbound"),
-    params: Bytes::from_static(b"{}"),
-}).await.unwrap();
-assert_eq!(peer.recv().await.unwrap().method(), Some("test/outbound"));
-
-let traffic = capture.snapshot();
-assert_eq!(traffic[0].direction(), WireDirection::PeerToEndpoint);
-assert_eq!(traffic[1].direction(), WireDirection::EndpointToPeer);
-# }
-```
+<!-- @include: ../../en/guides/testing.md#traffic -->
 
 `ServerJourney::start` 驱动 Server 完成 `initialize` 和 `initialized`；`finish` 发送 `shutdown` 与 `exit`，并返回 `Outcome`。`ClientJourney` 为 Client 执行对称流程，并暴露它的 `ServerHandle`。`start_with` 变体接受非默认初始化值；通过 `peer()`，测试可以控制自定义请求、通知、响应和脚本化 Transport 故障。
 

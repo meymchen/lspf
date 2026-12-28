@@ -9,7 +9,7 @@ const englishSidebar: DefaultTheme.SidebarItem[] = [
   {
     text: 'Learn',
     items: [
-      { text: 'Introduction', link: '/getting-started' },
+      { text: 'Getting started', link: '/getting-started' },
       { text: 'Core concepts', link: '/concepts' },
     ],
   },
@@ -61,7 +61,7 @@ const chineseSidebar: DefaultTheme.SidebarItem[] = [
   {
     text: '学习',
     items: [
-      { text: '简介', link: '/zh-cn/getting-started' },
+      { text: '快速开始', link: '/zh-cn/getting-started' },
       { text: '核心概念', link: '/zh-cn/concepts' },
     ],
   },
@@ -176,7 +176,8 @@ export default defineConfig({
   },
   head: [
     ['link', { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' }],
-    ['meta', { name: 'theme-color', content: '#0c131c' }],
+    ['meta', { name: 'theme-color', content: '#fcfcf7', media: '(prefers-color-scheme: light)' }],
+    ['meta', { name: 'theme-color', content: '#131916', media: '(prefers-color-scheme: dark)' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'lspf documentation' }],
   ],
@@ -186,11 +187,11 @@ export default defineConfig({
       lang: 'en',
       themeConfig: {
         nav: [
-          { text: 'Architecture', link: '/concepts' },
-          { text: 'Guides', link: '/getting-started' },
+          { text: 'Docs', link: '/getting-started' },
+          { text: 'Concepts', link: '/concepts' },
           { text: 'Examples', link: '/examples' },
-          { text: 'Built with lspf', link: '/built-with-lspf' },
           { text: 'Agents', link: '/guides/agents' },
+          { text: 'API', link: '/reference' },
         ],
       },
     },
@@ -201,11 +202,11 @@ export default defineConfig({
       themeConfig: {
         sidebar: chineseSidebar,
         nav: [
-          { text: '架构', link: '/zh-cn/concepts' },
-          { text: '指南', link: '/zh-cn/getting-started' },
+          { text: '文档', link: '/zh-cn/getting-started' },
+          { text: '核心概念', link: '/zh-cn/concepts' },
           { text: '示例', link: '/zh-cn/examples' },
-          { text: '应用案例', link: '/zh-cn/built-with-lspf' },
           { text: 'Agent', link: '/zh-cn/guides/agents' },
+          { text: 'API', link: '/zh-cn/reference' },
         ],
         editLink: { pattern: editPattern, text: '在 GitHub 上编辑此页' },
         lastUpdated: {
@@ -239,10 +240,21 @@ export default defineConfig({
   },
   markdown: {
     config(md) {
+      // Give the page and the local search index the same top-level heading.
+      md.core.ruler.after('block', 'lspf-page-title', (state) => {
+        const { title, layout } = state.env.frontmatter ?? {};
+        if (state.inlineMode || !title || layout || state.tokens.some((token) => token.tag === 'h1')) return;
+        const heading: typeof state.tokens = [];
+        state.md.block.parse(`# ${title}`, state.md, state.env, heading);
+        state.tokens.unshift(...heading);
+      });
+
       md.core.ruler.after('inline', 'lspf-rustdoc-links', (state) => {
         for (const token of state.tokens) {
-          if (token.type === 'fence' && token.info.startsWith('rust,')) {
+          if (token.type === 'fence' && /^rust(?:,|$)/.test(token.info)) {
             token.info = 'rust';
+            // Rustdoc compiles lines prefixed with "# " but hides them from readers.
+            token.content = token.content.replace(/^#(?: .*?)?\r?\n/gm, '').replace(/^##/gm, '#');
           }
 
           for (const child of token.children ?? []) {

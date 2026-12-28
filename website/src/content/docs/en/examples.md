@@ -3,18 +3,24 @@ title: Feature example servers
 description: Run small language servers that each demonstrate one part of LSP.
 ---
 
-Each example is a runnable stdio language server. The parsers are deliberately small,
-so the protocol interaction stays visible.
+The language feature examples use stdio. Their parsers are deliberately small
+so you can focus on the protocol. The transport examples also cover sockets and workers.
 
 ## Run an example
 
-```console
+Run from the root of the lspf repository with Rust 1.98 or newer. If you haven't
+cloned it yet, start with the first two commands:
+
+```bash
+git clone https://github.com/meymchen/lspf.git
+cd lspf
 cargo run -p lspf --example hover
 ```
 
-The process waits for an LSP client on stdin. In this repository, run
-`Run LSP example client (select example)` from VS Code to open an Extension Development
-Host connected to the selected server.
+The process waits for LSP messages on stdin. To try it in VS Code instead,
+open this repository, launch `Run LSP example client (select example)` and
+select `hover`. In the Extension Development Host, hover over a line containing
+only `2026-09-23` in a saved `.txt` file. The tooltip shows the date in several formats.
 
 Every example logs to stderr because stdout carries the LSP wire protocol.
 `RUST_LOG` selects the events—use `RUST_LOG=lspf=trace` for the full framework

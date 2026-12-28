@@ -3,18 +3,12 @@ title: Build a language server
 description: Build a complete stdio language server, then drive it from a terminal or editor.
 ---
 
-This tutorial builds a complete stdio language server from an empty Cargo
-project. The finished server answers `textDocument/hover` with a word count,
-publishes a diagnostic for every over-long line as the document changes, and
-exposes one Command the editor can invoke by name.
+Build a stdio server that counts words on hover, warns about lines longer than
+40 characters, and exposes a `tutorial.countWords` command. You need Rust 1.98
+or newer. You can test everything from a terminal without an editor.
 
-Nothing here is a snippet in isolation: `ci/check-tutorials.sh` extracts the
-manifest and complete program, substitutes the packaged crate path for the
-published lspf dependency, and compiles them in a fresh directory. The Client
-tutorial then drives a real LSP lifecycle. What you read is what CI runs.
-
-You need Rust 1.98 or newer. An editor is optional; the last step drives the
-server from a terminal.
+Create the project in step 1. Steps 2–6 explain the pieces. To run it first,
+skip to the [complete program](#7-the-complete-program) after step 1.
 
 ## 1. Create the crate
 
@@ -28,6 +22,7 @@ feature, which also selects the Tokio runtime that serves the connection.
 Every crate the program names appears here, including the ones lspf uses
 internally.
 
+<!-- #region manifest -->
 <!-- lspf:tutorial-manifest -->
 ```toml
 [package]
@@ -41,6 +36,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
+<!-- #endregion -->
 
 ## 2. Hold only your own state
 
@@ -69,6 +65,7 @@ handler's parameter and result types, and the `hoverProvider` capability the
 server will advertise. There is no `ServerCapabilities` literal to keep in
 sync.
 
+<!-- #region hover -->
 ```rust
 # use std::sync::Arc;
 # use lspf::types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
@@ -97,6 +94,8 @@ async fn hover(
 }
 ```
 
+<!-- #endregion -->
+
 Returning `Ok(None)` for an unknown URI is deliberate. A handler returns
 [`LspError`] only for a failure the editor should see as an error response;
 "nothing to show here" is a successful empty result.
@@ -109,6 +108,7 @@ handler for one of those methods therefore records a *post-mutation hook*: it
 observes the document the framework has already updated, and cannot replace
 the update.
 
+<!-- #region diagnostics -->
 ```rust
 # use std::sync::Arc;
 # use lspf::types::{
@@ -183,6 +183,8 @@ fn line_range(number: usize, line: &str, encoding: PositionEncoding) -> Range {
 }
 ```
 
+<!-- #endregion -->
+
 `ServerContext::publish_diagnostics` is the short form of
 `ctx.client().notify::<PublishDiagnostics>(…)`. For the rest of the
 server-to-client surface, including window messages, workspace edits, progress,
@@ -196,6 +198,7 @@ A Command is a user closure dispatched by name beneath
 handler's argument type, and registering it adds the name to the generated
 `executeCommandProvider` in registration order.
 
+<!-- #region command -->
 ```rust
 # use std::str::FromStr;
 # use std::sync::Arc;
@@ -225,6 +228,8 @@ async fn count_words(
 }
 ```
 
+<!-- #endregion -->
+
 Bad input from the editor is `invalid_params`; a well-formed request the
 server cannot satisfy is `invalid_request`. Both become JSON-RPC error
 responses with the codes LSP prescribes, and neither ends the connection. The
@@ -248,8 +253,10 @@ Two rules matter for a stdio server:
 
 ## 7. The complete program
 
-This is `src/main.rs` in full.
+Replace the contents of `src/main.rs` with the following code. The repository's
+`ci/check-tutorials.sh` builds this program and runs the tutorial client against it.
 
+<!-- #region program -->
 <!-- lspf:tutorial-program -->
 ```rust,no_run
 use std::str::FromStr;
@@ -400,19 +407,19 @@ async fn main() -> lspf::Result<()> {
     std::process::exit(outcome.code());
 }
 ```
+<!-- #endregion -->
 
 ## 8. Drive it from a terminal
 
-Complete the sibling [Client tutorial](client), then run its client
-against this server. The client waits for each response before it sends
-`shutdown`, so shutdown cannot cancel the hover request it is checking:
+Run this in `lspf-tutorial-server`:
 
 ```bash
 cargo build
-server="$(pwd)/target/debug/lspf-tutorial-server"
-[[ -x "${server}.exe" ]] && server="${server}.exe"
-cargo run --manifest-path ../lspf-tutorial-client/Cargo.toml -- "$server"
 ```
+
+Leave the binary stopped. From the parent directory, follow the
+[client tutorial](client) to create a sibling project. Its final command launches
+this server and waits for each reply before sending `shutdown`.
 
 The client asserts that initialization succeeds, diagnostics arrive, hover
 reports `11 words`, the Command returns `11`, and the shutdown outcome is a
@@ -426,7 +433,8 @@ stderr.
 
 ## 9. Point an editor at it
 
-`cargo install --path .` puts `lspf-tutorial-server` on your `PATH`. From
+Back in `lspf-tutorial-server`, run `cargo install --path .` and ensure Cargo's
+bin directory is on your `PATH`. From
 there, any editor that can launch a generic LSP server over stdio can use it;
 configure that editor to run `lspf-tutorial-server` for plain-text documents.
 For a ready-made editor extension alongside the Rust server, start from one of

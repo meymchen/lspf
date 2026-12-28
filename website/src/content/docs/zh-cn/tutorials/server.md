@@ -1,127 +1,98 @@
 ---
 title: 构建语言服务器
-description: 从零开始构建一个完整的类型安全 stdio 服务器。
+description: 用 Rust 实现悬停、行宽诊断和字数统计命令，在终端或编辑器里验证结果。
 ---
 
-本教程会构建一个 stdio 服务器：它可以响应悬停请求，并读取由 lspf 维护的文档状态。
+这个 stdio 服务器会在悬停时显示单词数，对超过 40 个字符的行发出警告，并提供 `tutorial.countWords` 命令。你需要 Rust 1.98 或更高版本。即使没有编辑器，也能在终端完成验证。
 
-## 1．创建 crate
+完成第 1 步后，可以直接运行[第 7 步的完整程序](#7-完整程序)，也可以先阅读第 2 至 6 步了解原理。
 
-```console
+## 1. 创建项目
+
+```bash
 cargo new lspf-tutorial-server
 cd lspf-tutorial-server
 ```
 
-```toml title="Cargo.toml"
-[package]
-name = "lspf-tutorial-server"
-version = "0.1.0"
-edition = "2024"
+用下面的配置替换 `Cargo.toml`。lspf 默认启用 stdio，程序还直接用到了 Tokio 和两个日志库。
 
-[dependencies]
-lspf = "1.0.0"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
+<!-- @include: ../../en/tutorials/server.md#manifest -->
 
-## 2．定义应用状态
+## 2. 定义应用状态
 
-框架负责文档、工作区状态和客户端连接。你的状态只保存应用自身的数据：
+lspf 通过 `ServerContext` 提供已同步的文档、工作区和客户端连接。应用只需保存自己的配置，这里是行宽上限：
 
 ```rust
 struct State {
-    product_name: &'static str,
+    max_line_width: usize,
 }
 ```
 
-## 3．注册类型化处理器
+处理器通过 `Arc<State>` 共享配置。需要修改共享状态时，可以在结构体中使用锁或并发映射。不要把只属于当前连接的 `ServerContext`、`DocumentsView` 或 `ClientHandle` 放进全局状态。
 
-```rust
-use std::sync::Arc;
-use lspf::types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
-use lspf::{CancellationToken, LspError, ServerContext};
+## 3. 响应悬停请求
 
-async fn hover(
-    state: Arc<State>,
-    ctx: ServerContext,
-    params: HoverParams,
-    _cancellation: CancellationToken,
-) -> Result<Option<Hover>, LspError> {
-    let uri = &params.text_document_position_params.text_document.uri;
-    let Some(document) = ctx.documents().get(uri) else {
-        return Ok(None);
-    };
+`lspf::features::hover()` 同时确定协议方法、处理器的参数与返回类型，以及初始化时声明的 `hoverProvider` 能力。处理器按 URI 读取已同步的文档，用空白字符分隔单词：
 
-    Ok(Some(Hover {
-        contents: HoverContents::MarkupContent(MarkupContent {
-            kind: MarkupKind::PlainText,
-            value: format!("{} · {} words", state.product_name,
-                document.text(None).split_whitespace().count()),
-        }),
-        range: None,
-    }))
-}
+<!-- @include: ../../en/tutorials/server.md#hover -->
+
+找不到文档时，`Ok(None)` 表示请求成功但没有提示。只有需要让编辑器收到错误响应时才返回 `LspError`。
+
+## 4. 响应文档变更
+
+收到 `textDocument/didOpen` 或 `textDocument/didChange` 时，框架先更新文档，再调用你的处理器。两个处理器可以复用同一个诊断函数。
+
+判断是否超长时，示例用 `chars().count()` 统计 Unicode 标量值。标记诊断范围时，列号要按协商的编码计算：UTF-8 数字节，UTF-16 数代码单元，UTF-32 数 Unicode 标量值。
+
+<!-- @include: ../../en/tutorials/server.md#diagnostics -->
+
+诊断携带实际读取的文档版本。当前没有超长行时，空列表会清除之前的警告。`ctx.publish_diagnostics(…)` 是 `ctx.client().notify::<PublishDiagnostics>(…)` 的简写。更多用法见[调用编辑器](../guides/outgoing-client)。
+
+## 5. 注册统计命令
+
+`.command("tutorial.countWords", count_words)` 将命令名加入 `executeCommandProvider.commands`。收到 `workspace/executeCommand` 时，框架把整个 `arguments` 数组解码为 `Vec<String>`，这里取第一个字符串作为文档 URI。
+
+<!-- @include: ../../en/tutorials/server.md#command -->
+
+缺少参数或 URI 无效时返回 `invalid_params`；文档未打开时返回 `invalid_request`。两者都会产生 JSON-RPC 错误响应，不会关闭连接。详见[错误与取消](../guides/errors-and-cancellation)。
+
+## 6. 构建并启动服务器
+
+`build()` 在连接建立前检查注册项。方法重复、命令名为空或能力冲突都会产生 `BuildError`。使用 stdio 时还要注意两点：
+
+- 标准输出只传输 LSP 消息。用 `println!` 输出日志会破坏协议，请把日志写入标准错误。
+- `serve()` 成功时返回 `Outcome`。框架不会自行终止进程，示例用 `outcome.code()` 决定退出码。
+
+## 7. 完整程序
+
+用下面的代码替换 `src/main.rs`，不用再拼接前面的片段。仓库的 `ci/check-tutorials.sh` 会编译这份程序，并用教程客户端连接它。
+
+<!-- @include: ../../en/tutorials/server.md#program -->
+
+## 8. 在终端验证
+
+在 `lspf-tutorial-server` 目录中运行：
+
+```bash
+cargo build
 ```
 
-返回 `Ok(None)` 表示“没有结果”。只有需要让编辑器收到错误响应时才使用 `LspError`。
+不需要手动启动服务器。回到上一级目录，按照[客户端教程](client)创建同级项目。最后一条命令会启动服务器，客户端收到各项结果后才发出 `shutdown`。
 
-## 4．响应文档变更
+客户端会检查初始化、一条超长行诊断、悬停文本 `11 words`、命令结果 `11` 和退出状态。初始化响应里的 `hoverProvider` 和 `executeCommandProvider` 来自注册项。设置 `RUST_LOG=lspf=trace` 可以在标准错误中查看协议事件。
 
-`textDocument/didOpen` 和 `textDocument/didChange` 是协议内置消息：引擎先解码并更新文档，再调用你注册的变更后钩子。钩子观察的是已经更新的不可变快照，不能替换框架更新。
+## 9. 连接编辑器
 
-在打开和变更钩子中读取 `ctx.documents()`，找出超过 `State` 行宽限制的行，并通过 `ctx.publish_diagnostics` 发送带文档版本的诊断。范围位置应使用 `Document` 的转换辅助方法计算；自行计算时从 `document.position_encoding()` 读取坐标编码；UTF-8 字节索引不能直接当作 UTF-16 或 UTF-32 位置。关闭文档时发送空诊断，避免客户端保留旧结果。
+回到 `lspf-tutorial-server`，运行 `cargo install --path .`，确认 Cargo 的可执行文件目录已加入 `PATH`。把编辑器中纯文本文件的 LSP 启动命令设为 `lspf-tutorial-server`，输入超过 40 个字符的一行，检查警告是否出现。
 
-通知处理器没有可返回给对端的错误响应。可恢复问题应记录到 stderr 或应用遥测；资源接纳或版本校验失败时，框架会保留旧快照且不运行钩子。
+要连同 Rust 服务器一起发布编辑器扩展，可以把处理器移到以下模板生成的项目里。模板的 README 包含改名、构建和调试说明。
 
-## 5．公开 Command
-
-用 `.command("tutorial.countWords", handler)` 注册命名命令。构建器会把名称加入 `executeCommandProvider.commands`，并把 `workspace/executeCommand` 分派给处理器。处理器应验证参数数量和 URI 类型，从 `ctx.documents()` 读取当前快照，检查取消令牌，再返回 JSON 值。参数无效或文档不存在时返回适合用户的 `LspError`，不要 panic。
-
-## 6．构建服务器并提供服务
-
-```rust
-use lspf::Server;
-
-#[tokio::main]
-async fn main() -> lspf::Result<()> {
-    let server = Server::builder(State { product_name: "My LS" })
-        .feature(lspf::features::hover(), hover)
-        .build()?;
-
-    let outcome = lspf::stdio(server).serve().await?;
-    std::process::exit(outcome.code());
-}
-```
-
-标准输出只用于 LSP 消息帧。请把 tracing 日志写入标准错误。
-
-## 7．组合完整程序
-
-把 `State`、hover 处理器、文档打开／变更钩子、诊断辅助函数和命令处理器放入 `src/main.rs`。构建器依次注册 hover、带增量 `TextDocumentSyncOptions` 的文档钩子和 `tutorial.countWords` 命令，再调用 `build()`。初始化 tracing 时使用 stderr writer；stdout 必须只承载 LSP 消息帧。
-
-`serve` 返回 `Outcome`，但 lspf 不会自行终止进程。顶层 `main` 应把错误返回给宿主，或在完成清理后使用 `outcome.code()` 决定退出码。
-
-## 8．从终端驱动
-
-先构建服务器和[客户端教程](client)中的客户端，再把服务器可执行文件的绝对路径传给客户端：
-
-```console
-cargo run -- /absolute/path/to/lspf-tutorial-server
-```
-
-客户端会完成 initialize／initialized，打开文档，断言一条超长行诊断，请求返回 `11 words` 的 hover，执行 `tutorial.countWords` 并断言结果为 11，随后发送 shutdown／exit 并检查进程状态。没有输出表示全部断言通过。
-
-## 9．连接编辑器
-
-编辑器插件应以 stdio 子进程启动服务器，把服务器能力作为 initialize 响应读取，并把日志保留在 stderr。不要在服务器内部硬编码重启或 UI 策略；这些属于启动它的编辑器。调试时可设置 `RUST_LOG=lspf=trace`，但仍不能把日志写到 stdout。
-
-要连同 Rust 服务器一起得到一个现成的编辑器扩展，可以从项目模板开始，再把本教程的处理器搬进生成的服务器。生成、改名以及构建与调试命令都写在各自模板的 README 里：
-
-- [`lspf-vscode-extension-template`](https://github.com/meymchen/lspf-vscode-extension-template)：一个 Rust 服务器，外加打包它的 TypeScript VS Code 扩展。
-- [`lspf-intellij-platform-plugin-template`](https://github.com/meymchen/lspf-intellij-platform-plugin-template)：一个 Rust 服务器，外加打包它的 IntelliJ 平台插件。需要 2026.2 或更高版本的 JetBrains IDE。
+- [VS Code 扩展模板](https://github.com/meymchen/lspf-vscode-extension-template)：用 TypeScript 编写扩展并打包服务器。
+- [IntelliJ 平台插件模板](https://github.com/meymchen/lspf-intellij-platform-plugin-template)：需要 JetBrains IDE 2026.2 或更高版本。
 
 ## 下一步
 
 - [功能注册](../guides/features-and-workspace)介绍更多功能描述符；[工作区状态](../guides/workspace-state)介绍文档、笔记本和文件提供器。
-- [调用编辑器](../guides/outgoing-client)介绍诊断、配置、刷新和工作区编辑；[进度与自定义消息](../guides/progress-and-custom-messages)介绍长时间运行的工作和协议扩展。
-- [错误与取消](../guides/errors-and-cancellation)介绍可见错误、取消令牌和阻塞工作。
-- [资源与可观测性策略](../guides/operations)介绍资源预算和遥测；[部署与故障排查](../guides/deployment-and-troubleshooting)介绍关闭策略和进程拓扑。
+- [协议测试](../guides/testing)介绍如何在进程内测试服务器，无需拉起子进程。
+- [错误与取消](../guides/errors-and-cancellation)介绍错误响应、取消令牌和阻塞工作。
+- [资源与可观测性策略](../guides/operations)介绍预算与遥测；[部署与故障排查](../guides/deployment-and-troubleshooting)介绍关闭策略和进程拓扑。

@@ -101,9 +101,11 @@ assert.doesNotMatch(home, /http-equiv="refresh"/, 'English home must render at t
 const chineseHome = await readFile(new URL('zh-cn/index.html', distRoot), 'utf8');
 assert.doesNotMatch(chineseHome, /http-equiv="refresh"/, 'Chinese home must render at /zh-cn/');
 
-const rendered = (await Promise.all(canonicalFiles.map((path) =>
-  readFile(new URL(path, distRoot), 'utf8'),
-))).join('\n');
+const rendered = (await Promise.all(canonicalFiles.map(async (path) => {
+  const html = await readFile(new URL(path, distRoot), 'utf8');
+  assert.equal(html.match(/<h1\b/g)?.length, 1, `${path} must have one page title`);
+  return html;
+}))).join('\n');
 const rustdocLinks = rendered.match(/https:\/\/docs\.rs\/lspf\/latest\/lspf\/\?search=/g) ?? [];
 assert.equal(rustdocLinks.length, expectedRustdocLinks, 'all rustdoc links must be rewritten');
 for (const [, href] of rendered.matchAll(/href="([^"]+)"/g)) {
