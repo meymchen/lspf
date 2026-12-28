@@ -237,7 +237,6 @@ impl Document {
     }
 
     // Use the rope's existing indexes without materializing a line string.
-    // Position/offset conversions retain their legacy line-ending behavior.
     fn content_char_index(&self, position: Position) -> Option<usize> {
         let line = self.line_content(position.line)?;
         let index = self.encoding.char_index(line, position.character)?;
@@ -262,103 +261,38 @@ impl Document {
         Some(line.slice(..end))
     }
 
-    /// Convert an LSP `Position` to a byte offset into the rope, using the
-    /// snapshot's encoding. Returns `None` if the position is out of range.
+    /// Convert an LSP `Position` to a byte offset into this snapshot, using its
+    /// encoding.
+    ///
+    /// Positions follow the same line model as [`Self::text`]: `None` for a
+    /// nonexistent line, a column past the line content, or a column inside an
+    /// encoded scalar. End-of-line is before its terminator, so no position
+    /// lands inside a line terminator.
     pub fn position_to_offset(&self, position: Position) -> Option<usize> {
-        let line_idx = position.line as usize;
-        if line_idx >= self.text.len_lines() {
-            return None;
-        }
-        let line_start_byte = self.text.line_to_byte(line_idx);
-        let line_text: String = self.text.line(line_idx).into();
-
-        match self.encoding {
-            PositionEncoding::Utf8 => {
-                let byte_in_line = position.character as usize;
-                // `character` is a byte offset, but it must land within the
-                // line's content (excluding the trailing line break) and on a
-                // UTF-8 char boundary — otherwise the offset would split a
-                // codepoint and corrupt a later edit.
-                let content_len = line_text.trim_end_matches(['\r', '\n']).len();
-                if byte_in_line > content_len || !line_text.is_char_boundary(byte_in_line) {
-                    return None;
-                }
-                Some(line_start_byte + byte_in_line)
-            }
-            PositionEncoding::Utf16 => {
-                let mut utf16_count = 0usize;
-                for (byte_idx, ch) in line_text.char_indices() {
-                    if utf16_count == position.character as usize {
-                        return Some(line_start_byte + byte_idx);
-                    }
-                    utf16_count += ch.len_utf16();
-                }
-                if utf16_count == position.character as usize {
-                    return Some(line_start_byte + line_text.len());
-                }
-                None
-            }
-            PositionEncoding::Utf32 => {
-                let character = position.character as usize;
-                let line_content = line_text.trim_end_matches(['\r', '\n']);
-                line_content
-                    .char_indices()
-                    .nth(character)
-                    .map(|(byte_idx, _)| line_start_byte + byte_idx)
-                    .or_else(|| {
-                        (character == line_content.chars().count())
-                            .then_some(line_start_byte + line_content.len())
-                    })
-            }
-        }
+        self.content_char_index(position)
+            .map(|index| self.text.char_to_byte(index))
     }
 
-    /// Convert a byte offset into an LSP `Position`, using this snapshot's
-    /// encoding. Returns `None` if the offset is out of range.
+    /// Convert a byte offset into this snapshot to an LSP `Position`, using its
+    /// encoding.
+    ///
+    /// An offset inside a scalar maps to that scalar's start, and an offset
+    /// inside a line terminator, such as between CR and LF, maps to the end of
+    /// the line content. Returns `None` past the end of the snapshot.
     pub fn offset_to_position(&self, offset: usize) -> Option<Position> {
         if offset > self.text.len_bytes() {
             return None;
         }
-        let line_idx = self.text.byte_to_line(offset);
-        let line_start_byte = self.text.line_to_byte(line_idx);
-        let line_offset = offset - line_start_byte;
-        let line_text: String = self.text.line(line_idx).into();
-
-        match self.encoding {
-            PositionEncoding::Utf8 => Some(Position {
-                line: line_idx as u32,
-                character: line_offset as u32,
-            }),
-            PositionEncoding::Utf16 => {
-                let mut utf16_count = 0usize;
-                for (byte_idx, ch) in line_text.char_indices() {
-                    if byte_idx == line_offset {
-                        return Some(Position {
-                            line: line_idx as u32,
-                            character: utf16_count as u32,
-                        });
-                    }
-                    utf16_count += ch.len_utf16();
-                }
-                Some(Position {
-                    line: line_idx as u32,
-                    character: utf16_count as u32,
-                })
-            }
-            PositionEncoding::Utf32 => line_text
-                .char_indices()
-                .find(|(byte_idx, _)| *byte_idx == line_offset)
-                .map(|(_, _)| Position {
-                    line: line_idx as u32,
-                    character: line_text[..line_offset].chars().count() as u32,
-                })
-                .or_else(|| {
-                    (line_offset == line_text.len()).then_some(Position {
-                        line: line_idx as u32,
-                        character: line_text.chars().count() as u32,
-                    })
-                }),
-        }
+        // A byte inside a scalar maps to that scalar's char index.
+        let index = self.text.byte_to_char(offset);
+        let line = self.text.char_to_line(index);
+        let line_number = u32::try_from(line).ok()?;
+        let content = self.line_content(line_number)?;
+        let column = (index - self.text.line_to_char(line)).min(content.len_chars());
+        Some(Position::new(
+            line_number,
+            self.encoding.column(content, column)?,
+        ))
     }
 
     /// Apply one content change to this document's text, interpreting a
@@ -780,14 +714,14 @@ impl DocumentsView {
 
     /// Convert a position in `uri` to a byte offset using the connection's
     /// negotiated encoding. `None` if the document is not open or the position
-    /// is out of range.
+    /// is invalid under [`Document::position_to_offset`].
     pub fn position_to_offset(&self, uri: &Uri, position: Position) -> Option<usize> {
         self.documents.position_to_offset(uri, position)
     }
 
     /// Convert a byte offset in `uri` to a position using the connection's
-    /// negotiated encoding. `None` if the document is not open or the offset is
-    /// out of range.
+    /// negotiated encoding, as [`Document::offset_to_position`] does. `None` if
+    /// the document is not open or the offset is past its end.
     pub fn offset_to_position(&self, uri: &Uri, offset: usize) -> Option<Position> {
         self.documents.offset_to_position(uri, offset)
     }
@@ -1175,16 +1109,103 @@ mod tests {
             assert_eq!(docs.offset_to_position(&u, 3), Some(at(1, 0)));
             assert_eq!(docs.position_to_offset(&u, at(1, 1)), Some(4));
             assert_eq!(docs.position_to_offset(&u, at(2, 0)), Some(5));
-        }
+            assert_eq!(docs.position_to_offset(&u, at(0, 2)), None, "{encoding:?}");
+            assert_eq!(docs.position_to_offset(&u, at(0, 3)), None, "{encoding:?}");
+            assert_eq!(docs.position_to_offset(&u, at(1, 2)), None, "{encoding:?}");
+            assert_eq!(
+                docs.offset_to_position(&u, 2),
+                Some(at(0, 1)),
+                "inside CRLF"
+            );
 
-        let (docs, u) = opened_with_encoding(
-            "file:///line-endings.txt",
-            "x\r\ny\n",
+            // vscode-languageserver-node's mixed-terminator end-of-line vectors.
+            let (docs, u) = opened_with_encoding("file:///mixed.txt", "A\nB\rC\r\nD", encoding);
+            for (line, end) in [(0, 1), (1, 3), (2, 5), (3, 8)] {
+                assert_eq!(docs.position_to_offset(&u, at(line, 1)), Some(end));
+                assert_eq!(
+                    docs.position_to_offset(&u, at(line, 2)),
+                    None,
+                    "line {line}"
+                );
+            }
+            assert_eq!(
+                docs.offset_to_position(&u, 6),
+                Some(at(2, 1)),
+                "inside CRLF"
+            );
+        }
+    }
+
+    #[test]
+    fn edits_cannot_land_inside_or_after_any_line_terminator() {
+        for encoding in [
+            PositionEncoding::Utf8,
             PositionEncoding::Utf32,
-        );
-        assert_eq!(docs.position_to_offset(&u, at(0, 2)), None);
-        assert_eq!(docs.position_to_offset(&u, at(0, 3)), None);
-        assert_eq!(docs.position_to_offset(&u, at(1, 2)), None);
+            PositionEncoding::Utf16,
+        ] {
+            for text in [
+                "a\nb",
+                "a\rb",
+                "a\u{b}b",
+                "a\u{c}b",
+                "a\u{85}b",
+                "a\u{2028}b",
+                "a\u{2029}b",
+            ] {
+                let (docs, u) = opened_with_encoding("file:///terminator.txt", text, encoding);
+                assert_eq!(docs.position_to_offset(&u, at(0, 1)), Some(1));
+                assert_eq!(
+                    docs.position_to_offset(&u, at(0, 2)),
+                    None,
+                    "{encoding:?} {text:?}"
+                );
+                let b = text.len() - 1;
+                assert_eq!(docs.offset_to_position(&u, b), Some(at(1, 0)));
+                // Every byte of the terminator maps to the end of line 0.
+                for offset in 1..b {
+                    assert_eq!(docs.offset_to_position(&u, offset), Some(at(0, 1)));
+                }
+
+                let inside = Range::new(at(0, 2), at(0, 2));
+                assert!(
+                    docs.apply_changes(&u, 2, [change(Some(inside), "Z")])
+                        .is_err()
+                );
+                let doc = docs.get(&u).unwrap();
+                assert_eq!(doc.text(None), text, "{encoding:?}");
+                assert_eq!(doc.version(), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn offsets_inside_a_scalar_snap_to_its_start() {
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf32,
+            PositionEncoding::Utf16,
+        ] {
+            // é spans bytes 0..2 and 😀 spans 2..6.
+            let (docs, u) = opened_with_encoding("file:///scalar.txt", "é😀\nx", encoding);
+            let after_e = match encoding {
+                PositionEncoding::Utf8 => 2,
+                _ => 1,
+            };
+            assert_eq!(
+                docs.offset_to_position(&u, 1),
+                Some(at(0, 0)),
+                "{encoding:?}"
+            );
+            for offset in 3..6 {
+                assert_eq!(
+                    docs.offset_to_position(&u, offset),
+                    Some(at(0, after_e)),
+                    "{encoding:?} {offset}"
+                );
+            }
+            assert_eq!(docs.offset_to_position(&u, 8), Some(at(1, 1)));
+            assert_eq!(docs.offset_to_position(&u, 9), None, "past the end");
+        }
     }
 
     #[test]

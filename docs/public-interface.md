@@ -124,8 +124,10 @@ text, without a store lock or public Rope type. Text reads can allocate their se
 fragment, while line ranges only compute coordinates. Valid partial reads do
 not materialize the whole document; invalid ranges fall back to a full read.
 `position_to_offset(Position)` and `offset_to_position(usize)` use the same
-retained encoding and preserve their
-conversion behavior. The native and real-target WASM interface checks compile
+retained encoding and line model as text reads. `position_to_offset` rejects
+columns past line content or inside an encoded scalar; `offset_to_position`
+maps an offset inside a scalar or line terminator to the preceding boundary
+and returns `None` only past the end. The native and real-target WASM interface checks compile
 the queries through the shared downstream signature fixture.
 
 This replaces `text() -> String` with one optional-range reader. Migrate whole
