@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0](https://github.com/meymchen/lspf/compare/v1.0.4...v1.1.0) - 2026-12-28
+
+### Added
+
+- *(client)* Deliver typed partial results per request ([#347](https://github.com/meymchen/lspf/pull/347))
+
+### Fixed
+
+- *(documents)* Convert positions with the text-read line model ([#355](https://github.com/meymchen/lspf/pull/355))
+- *(server)* Expire request progress before sending the response ([#348](https://github.com/meymchen/lspf/pull/348))
+- *(client)* Disconnect when an in-flight shutdown is abandoned ([#349](https://github.com/meymchen/lspf/pull/349))
+- *(testing)* Omit params from the journey's shutdown and exit ([#346](https://github.com/meymchen/lspf/pull/346))
+- Upgrade the language client to 12.0.0 and patch serde_json advisories ([#344](https://github.com/meymchen/lspf/pull/344))
+
+### Other
+
+- Redesign the bilingual site and fix the runnable Rust tutorials
+- *(documents)* Compare CRLF-forming edits with fresh snapshots ([#352](https://github.com/meymchen/lspf/pull/352))
+- *(client)* Verify reverse request capacity across cancellation and timeout ([#351](https://github.com/meymchen/lspf/pull/351))
+
 ## [1.0.4](https://github.com/meymchen/lspf/compare/v1.0.3...v1.0.4) - 2026-11-25
 
 ### Changed
