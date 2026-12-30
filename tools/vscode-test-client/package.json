@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "vscode-languageclient": "^12.0.0",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
